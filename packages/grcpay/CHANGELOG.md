@@ -1,3 +1,19 @@
+# [grcpay-v1.2.0](https://github.com/gridcat/grcpay/compare/grcpay-v1.1.5...grcpay-v1.2.0) (2026-12-06)
+
+
+### Bug Fixes
+
+* **grcpay:** discard webhook response bodies unread ([d47b539](https://github.com/gridcat/grcpay/commit/d47b539634513f9d557db2757209e3d2bc0e0a2c))
+* **grcpay:** keep the broadcast marker when a send may have gone out ([47250fd](https://github.com/gridcat/grcpay/commit/47250fdc1260d1d63b2d6f53134c0f0747c628df))
+* **grcpay:** re-check the deposit before paying out a funded wallet ([6d3129d](https://github.com/gridcat/grcpay/commit/6d3129d331e71ad745a5da15545fb33b20441c84))
+* **grcpay:** retry incomplete expired refunds and record the receipts they cover ([df65a82](https://github.com/gridcat/grcpay/commit/df65a820eec6160caaf479b2342f842f44ab079d))
+
+
+### Features
+
+* **grcpay:** add held wallets released or refunded by the integrator ([d0accf0](https://github.com/gridcat/grcpay/commit/d0accf0e0f7ab7451e2d25b7a281d69fe973716d))
+* **grcpay:** show held wallets and wallets stuck mid-send ([237db2e](https://github.com/gridcat/grcpay/commit/237db2ebe0b0ea122e0f8acd347bbabbd31c66fc))
+
 # [grcpay-v1.1.5](https://github.com/gridcat/grcpay/compare/grcpay-v1.1.4...grcpay-v1.1.5) (2026-11-11)
 
 
