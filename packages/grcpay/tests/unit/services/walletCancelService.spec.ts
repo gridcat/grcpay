@@ -1,6 +1,8 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WalletCancelServiceClass, WalletCancelError } from '../../../src/services/wallet/walletCancelService';
-import { Wallet, WalletStatus, WalletMode } from '../../../src/models/Wallet';
+import {
+  Wallet, WalletHold, WalletStatus, WalletMode,
+} from '../../../src/models/Wallet';
 import { db } from '../../../src/lib/db';
 import { setupTestDb, truncateAll, insertWallet } from '../../helpers/db';
 
@@ -42,6 +44,8 @@ describe('WalletCancelService', () => {
     WalletStatus.new,
     WalletStatus.confirming,
     WalletStatus.funded,
+    // A held wallet is refunded to the buyer by cancelling it.
+    WalletStatus.held,
   ])('transitions a %s wallet (tx_out NULL) to expired', async (status) => {
     const row = await insertWallet({ status });
     const wallet = walletWithStatus(Number(row.id), status);
@@ -184,5 +188,17 @@ describe('WalletCancelService', () => {
       .where('id', '=', row.id)
       .executeTakeFirstOrThrow();
     expect(after.status).toBe('funded');
+  });
+
+  // A released wallet is `funded` until the forward goes out, and
+  // `funded` is cancellable: the release must still win.
+  it('refuses a held wallet that was released', async () => {
+    const row = await insertWallet({ status: WalletStatus.funded, recipient: 'Srecipient_1234567890abcdefghijkl' });
+    await db.updateTable('wallets').set({ hold: WalletHold.released }).where('id', '=', row.id).execute();
+
+    await expect(service.cancelWallet(walletWithStatus(Number(row.id), WalletStatus.funded))).rejects.toBeInstanceOf(WalletCancelError);
+
+    const after = await db.selectFrom('wallets').select('status').where('id', '=', row.id).executeTakeFirstOrThrow();
+    expect(after.status).toBe(WalletStatus.funded);
   });
 });

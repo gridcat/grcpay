@@ -8,7 +8,9 @@ import { WalletInput, WalletSchema, WalletData } from './schemas/WalletSchema';
 import { ErrorModel } from '../models/Error';
 import { WalletsCreatorService } from '../services/wallet/walletCreatorService';
 import { WalletCancelService, WalletCancelError } from '../services/wallet/walletCancelService';
+import { WalletReleaseService, WalletReleaseError } from '../services/wallet/walletReleaseService';
 import { WalletsService } from '../services/wallet/walletsService';
+import { hashToken, tokenMatches } from '../lib/walletToken';
 import { config } from '../config';
 
 const { Store } = yayson();
@@ -86,6 +88,42 @@ export class WalletController extends Controller {
     }
   }
 
+  public async releaseByAddress(wallet: Wallet): Promise<void> {
+    try {
+      await WalletReleaseService.releaseWallet(wallet);
+      this.res.status(StatusCodes.NO_CONTENT).send();
+    } catch (e) {
+      const status = e instanceof WalletReleaseError
+        ? StatusCodes.CONFLICT
+        : StatusCodes.INTERNAL_SERVER_ERROR;
+      this.res
+        .status(status)
+        .send({
+          errors: [
+            new ErrorModel(
+              status,
+              e instanceof WalletReleaseError ? e.message : getReasonPhrase(status),
+            ),
+          ],
+        });
+    }
+  }
+
+  // A hold parks a buyer's money in this instance's hot wallet, so it
+  // is only for callers the operator gave HOLD_KEY to. No key
+  // configured means no holds at all.
+  private holdAllowed(): boolean {
+    const header = this.req.headers['x-hold-key'];
+    const key = Array.isArray(header) ? header[0] : header;
+    // Read the raw env string first: the config loader turns an
+    // all-digit key into a number and rounds a long one.
+    const configured = process.env.HOLD_KEY ?? (
+      config.HOLD_KEY === undefined ? '' : String(config.HOLD_KEY)
+    );
+    if (!configured || !key) return false;
+    return tokenMatches(key, hashToken(configured));
+  }
+
   public async createWallet(input: WalletInput): Promise<void> {
     let data: WalletData;
 
@@ -116,12 +154,27 @@ export class WalletController extends Controller {
       return;
     }
 
+    if (data.hold && !this.holdAllowed()) {
+      this.res
+        .status(StatusCodes.FORBIDDEN)
+        .send({
+          errors: [
+            new ErrorModel(
+              StatusCodes.FORBIDDEN,
+              'Held wallets are not available to this caller',
+            ),
+          ],
+        });
+      return;
+    }
+
     const result = await this.walletCreatorService.createWallet(
       Number(data.amountRequired),
       data.recipient,
       data.mode,
       data.lifespanSeconds,
       data.webhookUrl,
+      data.hold,
     );
 
     this.res

@@ -1,4 +1,12 @@
-import { beforeAll, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
+import {
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+  type Mock,
+} from 'vitest';
 
 vi.mock('axios', () => ({ default: { post: vi.fn() } }));
 vi.mock('../../../src/lib/ssrfGuard', async () => {
@@ -91,6 +99,17 @@ describe('WebhookDispatcherService', () => {
     expect(row.status).toBe('delivered');
     expect(Number(row.last_response_code)).toBe(200);
     expect(row.attempts).toBe(BigInt(1));
+  });
+
+  it('streams the response and discards the body unread', async () => {
+    await seed();
+    const destroy = vi.fn();
+    mockedPost.mockResolvedValue({ status: 200, data: { destroy } });
+
+    await service.dispatchDue();
+
+    expect(mockedPost.mock.calls[0][2]).toMatchObject({ responseType: 'stream' });
+    expect(destroy).toHaveBeenCalledOnce();
   });
 
   it('signs the exact body with HMAC-SHA256 over "<ts>.<event_id>.<attempt>.<body>"', async () => {

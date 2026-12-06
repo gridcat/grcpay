@@ -1,4 +1,6 @@
-import { Wallet, WalletMode, WalletStatus } from '../../models/Wallet';
+import {
+  Wallet, WalletHold, WalletMode, WalletStatus,
+} from '../../models/Wallet';
 import { rpc } from '../../lib/gridcoin';
 import { db, now } from '../../lib/db';
 import { log } from '../../lib/log';
@@ -19,10 +21,14 @@ export class WalletsCreatorServiceClass {
     mode?: WalletMode,
     lifespanSeconds?: number,
     webhookUrl?: string,
+    hold?: boolean,
   ) {
     const resolvedMode = mode ?? WalletMode.checkout;
     if (!amountRequired) {
       throw new Error('Required amount is required');
+    }
+    if (hold && !recipient) {
+      throw new Error('A held wallet needs a recipient');
     }
 
     // Preflight: if the caller supplied a forwarding recipient, ask
@@ -96,6 +102,7 @@ export class WalletsCreatorServiceClass {
           lifespan_seconds: lifespanSeconds == null ? null : BigInt(lifespanSeconds),
           token_hash: tokenHash,
           refund_attempts: BigInt(0),
+          hold: hold ? WalletHold.held : WalletHold.none,
           created_at: timestamp,
           updated_at: timestamp,
         })
@@ -164,6 +171,13 @@ export class WalletsCreatorServiceClass {
       action: 'mode',
       newStatus: resolvedMode,
     });
+    if (hold) {
+      getEventEmitter<DbLogMessage>().emit('log', {
+        walletId,
+        action: 'hold',
+        newStatus: 'true',
+      });
+    }
     if (lifespanSeconds != null) {
       getEventEmitter<DbLogMessage>().emit('log', {
         walletId,

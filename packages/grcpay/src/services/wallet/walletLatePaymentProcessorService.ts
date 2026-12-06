@@ -9,7 +9,7 @@ import { findSenderAddress } from './senderLookup';
 import { recordTxFee } from './txFee';
 import { canRetryRefund } from '../../lib/refundBackoff';
 import { grc2halford, halford2grc, MIN_FEE_HALFORD as minFeeHalford } from '../../lib/nomination';
-import { TimeoutError } from '../../lib/withTimeout';
+import { sendMayHaveCommitted } from '../../lib/sendFailure';
 import type { WalletRow } from '../../lib/database';
 
 /**
@@ -86,6 +86,18 @@ export class WalletLatePaymentProcessorServiceClass {
     const balanceHalford = grc2halford(balanceGrc);
     const delta = balanceHalford - wallet.amount_recieved;
     if (delta <= BigInt(0)) {
+      return;
+    }
+    // amount_recieved is only a safe baseline if a live balance read wrote
+    // it. Two writers do: an expired refund, which also sets
+    // expired_refund_received, and a late refund, which also sets refund_tx.
+    // Expired refunds from before that column set neither.
+    if (wallet.status === WalletStatus.refunded
+      && wallet.expired_refund_received === null && wallet.refund_tx === null) {
+      log.error(
+        `Legacy refund for ${wallet.address} has unverified gross receipts. `
+        + 'Reconcile the expired refund baseline before processing late payments.',
+      );
       return;
     }
     log.info(
@@ -170,14 +182,13 @@ export class WalletLatePaymentProcessorServiceClass {
     try {
       tx = await this.grcRpc.sendToAddress(sender, refundGrc);
     } catch (e) {
-      // Timeout-after-commit: daemon may have committed before the
-      // RPC reply dropped. Leave the marker for operator
-      // reconciliation; the next tick's claim filter excludes the
-      // row, preventing a duplicate refund broadcast.
-      if (e instanceof TimeoutError) {
+      // The daemon may have committed before the reply was lost. Leave
+      // the marker for operator reconciliation; the next tick's claim
+      // filter excludes the row, preventing a duplicate refund broadcast.
+      if (sendMayHaveCommitted(e)) {
         log.error(
           `CRITICAL: late-payment sendToAddress to ${sender} for `
-          + `${wallet.address} timed out — daemon may have committed. `
+          + `${wallet.address} failed (${e}); the daemon may have committed. `
           + `Marker ${intentMarker} left in place for operator reconciliation.`,
         );
         return;

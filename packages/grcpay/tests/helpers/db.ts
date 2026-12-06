@@ -4,9 +4,11 @@ import * as webhooks from '../../src/migrations/20260519120000_webhooks';
 import * as pendingBroadcast from '../../src/migrations/20260526120000_pending_broadcast';
 import * as dbLogsDetail from '../../src/migrations/20260529130000_db_logs_detail';
 import * as incomingTxsSender from '../../src/migrations/20260529140000_incoming_txs_sender';
+import * as walletHold from '../../src/migrations/20261204000000_wallet_hold';
+import * as expiredRefundReceived from '../../src/migrations/20261206000000_expired_refund_received';
 import { db, now } from '../../src/lib/db';
 import { migrateToLatest } from '../../src/lib/migrate';
-import { WalletStatus, WalletMode } from '../../src/models/Wallet';
+import { WalletStatus, WalletMode, WalletHold } from '../../src/models/Wallet';
 import type { WalletRow } from '../../src/lib/database';
 
 interface InsertWalletOverrides {
@@ -24,6 +26,7 @@ interface InsertWalletOverrides {
   token_hash?: string;
   refund_attempts?: number;
   pending_broadcast?: string | null;
+  hold?: bigint;
   created_at?: string;
   updated_at?: string;
 }
@@ -49,6 +52,8 @@ export const bundledMigrations: Record<string, Migration> = {
   '20260526120000_pending_broadcast': pendingBroadcast,
   '20260529130000_db_logs_detail': dbLogsDetail,
   '20260529140000_incoming_txs_sender': incomingTxsSender,
+  '20261204000000_wallet_hold': walletHold,
+  '20261206000000_expired_refund_received': expiredRefundReceived,
 };
 
 // Keys are the bare filenames the production FileMigrationProvider would
@@ -109,6 +114,7 @@ export async function insertWallet(overrides: InsertWalletOverrides = {}): Promi
       token_hash: overrides.token_hash ?? 'deadbeef'.repeat(8),
       refund_attempts: BigInt(overrides.refund_attempts ?? 0),
       pending_broadcast: overrides.pending_broadcast ?? null,
+      hold: overrides.hold ?? WalletHold.none,
       created_at: ts,
       updated_at: overrides.updated_at ?? ts,
     })

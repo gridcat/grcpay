@@ -1,4 +1,4 @@
-import { WalletMode, WalletStatus } from '../../models/Wallet';
+import { WalletHold, WalletMode, WalletStatus } from '../../models/Wallet';
 import { rpc } from '../../lib/gridcoin';
 import { db, now } from '../../lib/db';
 import { config } from '../../config';
@@ -9,7 +9,7 @@ import { findSenderAddress } from './senderLookup';
 import { recordTxFee } from './txFee';
 import { canRetryRefund } from '../../lib/refundBackoff';
 import { halford2grc, grc2halford, MIN_FEE_HALFORD as minFeeHalford } from '../../lib/nomination';
-import { TimeoutError } from '../../lib/withTimeout';
+import { sendMayHaveCommitted } from '../../lib/sendFailure';
 import type { WalletRow } from '../../lib/database';
 
 // outcome:
@@ -38,6 +38,10 @@ export class WalletFundedProcessorServiceClass {
   // right behavior (operator should re-notice on first boot post-fix).
   private stalledAlerted = new Set<string>();
 
+  // Same once-per-episode alerting for wallets whose deposit is no
+  // longer fully confirmed (see filterStillBacked).
+  private unbackedAlerted = new Set<string>();
+
   constructor(
     private grcRpc = rpc,
   ) {}
@@ -59,7 +63,13 @@ export class WalletFundedProcessorServiceClass {
     // previously wedged the job loop for over an hour when the wallet
     // daemon's RPC got stuck (loop entered, blocked on setTXfee,
     // never returned even though there was literally nothing to do).
-    const funded = await this.loadFunded();
+    const loaded = await this.loadFunded();
+    // Held wallets get parked instead of paid out. Parking needs no
+    // RPC, so they are split off before the setTXfee gate below.
+    await this.parkHeld(loaded.filter((w) => w.hold === WalletHold.held));
+    const funded = await this.filterStillBacked(
+      loaded.filter((w) => w.hold !== WalletHold.held),
+    );
     if (!funded.length) return;
 
     const withRecipient = funded.filter((w) => w.recipient !== null);
@@ -79,6 +89,95 @@ export class WalletFundedProcessorServiceClass {
 
     await this.processWithoutRecipient(withoutRecipient);
     await this.processWithRecipient(withRecipient);
+  }
+
+  // The balance updater stops reading an address once its wallet is
+  // funded, and the payouts below only check the daemon's pooled
+  // balance, which other invoices' coins can cover. A deposit reorged
+  // or double-spent away after MIN_CONFIRMATIONS would then be paid out
+  // of someone else's money. Re-read each address and hold any wallet
+  // whose confirmed receipts no longer cover the recorded amount. Past
+  // its deadline such a wallet goes to `error`, so the rescue expires it
+  // and the expired processor refunds whatever is still confirmed.
+  private async filterStillBacked(wallets: WalletRow[]): Promise<WalletRow[]> {
+    const backed: WalletRow[] = [];
+    for (const wallet of wallets) {
+      let confirmedHalford: bigint;
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        confirmedHalford = grc2halford(await this.grcRpc.getReceivedByAddress(
+          wallet.address,
+          config.MIN_CONFIRMATIONS,
+        ));
+      } catch (e) {
+        log.warn(`Skipping ${wallet.address} this tick: balance re-check failed: ${e}`);
+        if (this.isPastDeadline(wallet)) {
+          // eslint-disable-next-line no-await-in-loop
+          await this.parkPastDeadline(wallet, `balance re-check failed before expiry: ${e}`);
+        }
+        continue;
+      }
+      if (confirmedHalford >= wallet.amount_recieved) {
+        this.unbackedAlerted.delete(wallet.address);
+        backed.push(wallet);
+        continue;
+      }
+      if (this.isPastDeadline(wallet)) {
+        this.unbackedAlerted.delete(wallet.address);
+        // eslint-disable-next-line no-await-in-loop
+        await this.parkPastDeadline(
+          wallet,
+          `deposit not covered before expiry: ${confirmedHalford} of `
+          + `${wallet.amount_recieved} halford confirmed`,
+        );
+        continue;
+      }
+      if (!this.unbackedAlerted.has(wallet.address)) {
+        this.unbackedAlerted.add(wallet.address);
+        log.error(
+          `CRITICAL: ${wallet.address} records ${wallet.amount_recieved} halford received but `
+          + `only ${confirmedHalford} is confirmed now (reorg or double-spend?). Payout held `
+          + 'until the deposit is covered again.',
+        );
+      }
+    }
+    return backed;
+  }
+
+  private isPastDeadline(wallet: WalletRow): boolean {
+    const lifespanSec = wallet.lifespan_seconds === null
+      ? config.LIFE_SPAN
+      : Number(wallet.lifespan_seconds);
+    return Date.now() >= new Date(wallet.created_at).getTime() + lifespanSec * 1000;
+  }
+
+  // Moves a funded wallet that can't be paid out by its deadline to
+  // `error`. The attempt is COUNTED on the way out, because expireWallets
+  // rate-limits its rescue on this counter: a zero would let the rescue
+  // fire on the very next tick and bounce the row straight back to
+  // `funded`.
+  private async parkPastDeadline(wallet: WalletRow, detail: string): Promise<void> {
+    const result = await db
+      .updateTable('wallets')
+      .set({
+        status: WalletStatus.error,
+        refund_attempts: BigInt(Number(wallet.refund_attempts) + 1),
+        updated_at: now(),
+      })
+      .where('id', '=', wallet.id)
+      .where('status', '=', WalletStatus.funded)
+      .executeTakeFirst();
+    if (!result.numUpdatedRows || Number(result.numUpdatedRows) === 0) {
+      log.warn(`Parking ${wallet.address} past its deadline lost the race — concurrent writer.`);
+      return;
+    }
+    getEventEmitter<DbLogMessage>().emit('log', {
+      walletId: Number(wallet.id),
+      action: 'status',
+      oldStatus: WalletStatus.funded,
+      newStatus: WalletStatus.error,
+      detail,
+    });
   }
 
   private shouldDeferForBackoff(wallet: WalletRow): boolean {
@@ -186,16 +285,15 @@ export class WalletFundedProcessorServiceClass {
     try {
       tx = await this.grcRpc.sendToAddress(sender, refundAmountGrc);
     } catch (e) {
-      // Timeout-after-commit: same hazard as the merchant-forward
-      // catch path — daemon may have committed the broadcast before
-      // the RPC reply dropped. Keep the marker; recovery is operator-
-      // driven via recoverInterruptedSettlements. Returning 'retry'
-      // here would let the next tick re-enter and broadcast a second
-      // overpayment refund.
-      if (e instanceof TimeoutError) {
+      // Same hazard as the merchant-forward catch path: the daemon may
+      // have committed the broadcast before the reply was lost. Keep the
+      // marker; recovery is operator-driven via
+      // recoverInterruptedSettlements. Returning 'retry' here would let
+      // the next tick re-enter and broadcast a second overpayment refund.
+      if (sendMayHaveCommitted(e)) {
         log.error(
           `CRITICAL: overpayment refund sendToAddress for ${wallet.address} `
-          + 'timed out — daemon may have committed the broadcast. Marker '
+          + `failed (${e}); the daemon may have committed the broadcast. Marker `
           + `${intentMarker} left in place for operator reconciliation.`,
         );
         return {
@@ -205,7 +303,7 @@ export class WalletFundedProcessorServiceClass {
           refundedHalford: BigInt(0),
         };
       }
-      // Pre-commit failure (connection refused, wallet locked, etc.) —
+      // Pre-commit failure (connection refused, wallet locked, etc.):
       // broadcast didn't happen, clear the marker so the next tick
       // can retry.
       try {
@@ -483,6 +581,30 @@ export class WalletFundedProcessorServiceClass {
     }
   }
 
+  // Moves wallets created with `hold` from funded to held. Nothing is
+  // broadcast, not even the refund of an overpayment, which goes out
+  // with the forward on release. The status guard lets a cancel that
+  // landed after loadFunded win.
+  private async parkHeld(wallets: WalletRow[]): Promise<void> {
+    for (const wallet of wallets) {
+      const result = await db
+        .updateTable('wallets')
+        .set({ status: WalletStatus.held, updated_at: now() })
+        .where('id', '=', wallet.id)
+        .where('status', '=', WalletStatus.funded)
+        .where('hold', '=', WalletHold.held)
+        .executeTakeFirst();
+      if (!result.numUpdatedRows || Number(result.numUpdatedRows) === 0) continue;
+      log.info(`Holding funded wallet ${wallet.address} until released`);
+      getEventEmitter<DbLogMessage>().emit('log', {
+        walletId: Number(wallet.id),
+        action: 'status',
+        oldStatus: WalletStatus.funded,
+        newStatus: WalletStatus.held,
+      });
+    }
+  }
+
   private async processWithoutRecipient(fundedWallets: WalletRow[]): Promise<void> {
     log.info('Process funded without recipients');
     if (!fundedWallets.length) return;
@@ -598,18 +720,18 @@ export class WalletFundedProcessorServiceClass {
     try {
       tx = await this.grcRpc.sendMany('', recipients);
     } catch (e) {
-      if (e instanceof TimeoutError) {
-        // May have committed before the reply dropped — leave the marker
+      if (sendMayHaveCommitted(e)) {
+        // May have committed before the reply was lost. Leave the marker
         // for operator reconciliation (branch B). Re-broadcasting could
         // double-pay BOTH the buyer and the merchant.
         log.error(
-          `CRITICAL: combined settle sendMany for ${wallet.address} timed out — daemon `
-          + `may have committed. Marker ${intentMarker} left for operator reconciliation.`,
+          `CRITICAL: combined settle sendMany for ${wallet.address} failed (${e}); the `
+          + `daemon may have committed. Marker ${intentMarker} left for operator reconciliation.`,
         );
         return;
       }
-      // Pre-commit failure (e.g. cross-wallet "coins already spent"
-      // contention) — nothing broadcast. Clear the marker and bump the
+      // Pre-commit failure (e.g. insufficient spendable funds while a
+      // fresh UTXO matures) — nothing broadcast. Clear the marker and bump the
       // retry counter in one statement so the row stays `funded` and
       // self-heals on a later tick (throttled by shouldDeferForBackoff);
       // escalate to `error` only once retries are exhausted.
@@ -843,11 +965,7 @@ export class WalletFundedProcessorServiceClass {
       // bound holds customer money indefinitely — including a probe that
       // throws every tick. Both the shortfall branch and the probe catch
       // must therefore be able to terminalize.
-      const lifespanSec = wallet.lifespan_seconds === null
-        ? config.LIFE_SPAN
-        : Number(wallet.lifespan_seconds);
-      const deadline = new Date(wallet.created_at).getTime() + lifespanSec * 1000;
-      const pastDeadline = Date.now() >= deadline;
+      const pastDeadline = this.isPastDeadline(wallet);
 
       let spendableHalford: bigint | null = null;
       try {
@@ -875,32 +993,12 @@ export class WalletFundedProcessorServiceClass {
         }
         // Bounded by the wallet's own lifespan, NOT an attempt counter:
         // maturity is wall-clock, so counting attempts measures the wrong
-        // thing. The attempt is still COUNTED on the way out, because
-        // expireWallets rate-limits its rescue on this counter — a zero
-        // would let the rescue fire on the very next tick and bounce the
-        // row straight back to `funded`.
-        const expiredResult = await db
-          .updateTable('wallets')
-          .set({
-            status: WalletStatus.error,
-            refund_attempts: BigInt(Number(wallet.refund_attempts) + 1),
-            updated_at: now(),
-          })
-          .where('id', '=', wallet.id)
-          .where('status', '=', WalletStatus.funded)
-          .executeTakeFirst();
-        if (!expiredResult.numUpdatedRows || Number(expiredResult.numUpdatedRows) === 0) {
-          log.warn(`Spendability wait for ${wallet.address} lost the race — concurrent writer.`);
-          continue;
-        }
-        getEventEmitter<DbLogMessage>().emit('log', {
-          walletId: Number(wallet.id),
-          action: 'status',
-          oldStatus: WalletStatus.funded,
-          newStatus: WalletStatus.error,
-          detail: 'funds never became spendable before expiry: '
-            + `${spendableHalford ?? 'probe unavailable'} of ${remainingHalford} halford`,
-        });
+        // thing.
+        await this.parkPastDeadline(
+          wallet,
+          'funds never became spendable before expiry: '
+          + `${spendableHalford ?? 'probe unavailable'} of ${remainingHalford} halford`,
+        );
         continue;
       }
 
@@ -1116,21 +1214,21 @@ export class WalletFundedProcessorServiceClass {
           continue;
         }
         log.error(`Failed to process funded wallet ${wallet.address}: ${e}`);
-        // Timeout-after-commit hazard: when sendToAddress rejects with
-        // a TimeoutError, the daemon MAY have committed the broadcast
-        // before the RPC reply was dropped. Treating this as "no
+        // Commit-then-lost-reply hazard: when sendToAddress fails with a
+        // timeout, a connection reset or an unreadable reply, the daemon
+        // MAY have committed the broadcast before the reply was lost. Treating this as "no
         // broadcast happened" and flipping to `error` would let
         // expireWallets re-include the row → buyer refund issued by
         // expired processor → on top of the on-chain forward the
         // daemon may have actually broadcast → double-debit. Keep the
         // marker set; recoverInterruptedSettlements will log it for
         // operator reconciliation against on-chain history. Pre-commit
-        // failures (connection refused, wallet locked, malformed RPC)
-        // are safe to retry/refund — they fall through to the normal
+        // failures (connection refused, wallet locked, insufficient
+        // funds) are safe to retry/refund — they fall through to the normal
         // marker-clear + status=error path.
-        if (e instanceof TimeoutError) {
+        if (sendMayHaveCommitted(e)) {
           log.error(
-            `CRITICAL: sendToAddress for ${wallet.address} timed out — the `
+            `CRITICAL: sendToAddress for ${wallet.address} failed (${e}); the `
             + 'daemon may have committed the broadcast before the RPC reply '
             + `was dropped. Marker ${intentMarker} left in place; operator `
             + 'must reconcile against chain history.',
@@ -1200,10 +1298,9 @@ export class WalletFundedProcessorServiceClass {
           newStatus: exhausted
             ? WalletStatus.error
             : `attempt ${attempts}/${config.FORWARD_RETRY_MAX_ATTEMPTS}`,
-          // Persist WHY the forward failed (e.g. "transaction rejected —
-          // coins already spent") so it's visible to read-only
-          // observers, not just in stdout. Bounded so a verbose RPC
-          // error can't bloat the row.
+          // Persist WHY the forward failed (e.g. "Insufficient funds")
+          // so it's visible to read-only observers, not just in stdout.
+          // Bounded so a verbose RPC error can't bloat the row.
           detail: exhausted
             ? `forward failed after ${attempts} attempts: ${String(e).slice(0, 500)}`
             : `forward failed: ${String(e).slice(0, 500)}`,

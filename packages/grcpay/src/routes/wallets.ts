@@ -53,3 +53,16 @@ walletsRouter.delete(
     return controller.cancelByAddress(res.locals.wallet as Wallet);
   },
 );
+
+// Release a held wallet to its recipient. Same auth as GET. It shares
+// the rate-limit bucket with cancel, since that is the other call that
+// decides a held wallet's outcome.
+walletsRouter.post(
+  '/:id/release',
+  walletDeleteRateLimiter,
+  requireWalletToken,
+  async (req: Request, res: Response) => {
+    const controller = new WalletController(req, res);
+    return controller.releaseByAddress(res.locals.wallet as Wallet);
+  },
+);

@@ -1,9 +1,11 @@
 import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
+import { RPCError } from 'gridcoin-rpc/dist/Errors/RpcError';
 import { WalletFundedProcessorServiceClass } from '../../../src/services/wallet/walletFundedProcessorService';
 import { WalletsServiceClass } from '../../../src/services/wallet/walletsService';
-import { WalletStatus } from '../../../src/models/Wallet';
+import { WalletHold, WalletStatus } from '../../../src/models/Wallet';
 import { createMockRpc } from '../../helpers/mocks';
 import { db } from '../../../src/lib/db';
+import { log } from '../../../src/lib/log';
 import { setupTestDb, truncateAll, insertWallet } from '../../helpers/db';
 
 const mockEmit = vi.hoisted(() => vi.fn());
@@ -67,7 +69,67 @@ describe('WalletFundedProcessorService', () => {
     vi.clearAllMocks();
     await truncateAll();
     mockRpc = createMockRpc();
+    // Every deposit is still confirmed unless a test says otherwise.
+    mockRpc.getReceivedByAddress.mockResolvedValue(1_000_000);
     service = new WalletFundedProcessorServiceClass(mockRpc as never);
+  });
+
+  describe('held wallets', () => {
+    it('parks a funded wallet created with hold instead of forwarding it', async () => {
+      const row = await insertWallet({
+        address: WALLET_ADDR,
+        recipient: RECIPIENT_ADDR,
+        status: WalletStatus.funded,
+        amount_required: BigInt(1_000_000_000),
+        amount_recieved: BigInt(1_200_000_000),
+        hold: WalletHold.held,
+      });
+
+      await service.processFunded();
+      // A second tick must leave it parked too.
+      await service.processFunded();
+
+      const after = await readWallet(row.id);
+      expect(after.status).toBe(WalletStatus.held);
+      expect(after.tx_out).toBeNull();
+      expect(after.refund_tx).toBeNull();
+      expect(mockRpc.setTXfee).not.toHaveBeenCalled();
+      expect(mockRpc.sendToAddress).not.toHaveBeenCalled();
+      expect(mockRpc.sendMany).not.toHaveBeenCalled();
+      expect(mockEmit).toHaveBeenCalledWith('log', expect.objectContaining({
+        walletId: Number(row.id),
+        action: 'status',
+        oldStatus: WalletStatus.funded,
+        newStatus: WalletStatus.held,
+      }));
+    });
+
+    it('still pays out an ordinary wallet in the same tick', async () => {
+      const held = await insertWallet({
+        address: WALLET_ADDR,
+        recipient: RECIPIENT_ADDR,
+        status: WalletStatus.funded,
+        amount_recieved: BigInt(1_000_000_000),
+        hold: WalletHold.held,
+      });
+      const plain = await insertWallet({
+        address: 'Splain_addr_1234567890abcdefghijkl',
+        recipient: RECIPIENT_ADDR,
+        status: WalletStatus.funded,
+        amount_required: BigInt(1_000_000_000),
+        amount_recieved: BigInt(1_000_000_000),
+      });
+      mockRpc.sendToAddress.mockResolvedValue('tx_output_hash_123');
+
+      await service.processFunded();
+
+      expect((await readWallet(held.id)).status).toBe(WalletStatus.held);
+      // Only the ordinary wallet is forwarded.
+      expect(mockRpc.sendToAddress).toHaveBeenCalledExactlyOnceWith(RECIPIENT_ADDR, expect.any(Number), 'Splain_addr_1234567890abcdefghijkl');
+      const after = await readWallet(plain.id);
+      expect(after.status).toBe(WalletStatus.processed);
+      expect(after.tx_out).toBe('tx_output_hash_123');
+    });
   });
 
   describe('processWithoutRecipient', () => {
@@ -294,7 +356,7 @@ describe('WalletFundedProcessorService', () => {
         refund_attempts: 0,
       });
       wireFindSender(mockRpc);
-      mockRpc.sendMany.mockRejectedValueOnce(new Error('transaction rejected — coins already spent'));
+      mockRpc.sendMany.mockRejectedValueOnce(new RPCError('Insufficient funds', -6));
 
       await service.processFunded();
 
@@ -356,7 +418,7 @@ describe('WalletFundedProcessorService', () => {
         updated_at: farInThePast,
       });
       wireFindSender(mockRpc);
-      mockRpc.sendMany.mockRejectedValueOnce(new Error('still failing'));
+      mockRpc.sendMany.mockRejectedValueOnce(new RPCError('Insufficient funds', -6));
 
       await service.processFunded();
 
@@ -430,7 +492,7 @@ describe('WalletFundedProcessorService', () => {
         amount_recieved: BigInt(1_000_000_000),
         refund_attempts: 0,
       });
-      mockRpc.sendToAddress.mockRejectedValueOnce(new Error('Insufficient funds'));
+      mockRpc.sendToAddress.mockRejectedValueOnce(new RPCError('Insufficient funds', -6));
 
       await service.processFunded();
 
@@ -450,6 +512,26 @@ describe('WalletFundedProcessorService', () => {
       }));
     });
 
+    it('keeps the forward marker and does not resend when the reply is lost', async () => {
+      const row = await insertWallet({
+        address: WALLET_ADDR,
+        recipient: RECIPIENT_ADDR,
+        status: WalletStatus.funded,
+        amount_required: BigInt(1_000_000_000),
+        amount_recieved: BigInt(1_000_000_000),
+        refund_attempts: 0,
+      });
+      mockRpc.sendToAddress.mockRejectedValueOnce(Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }));
+
+      await service.processFunded();
+      await service.processFunded();
+
+      const after = await readWallet(row.id);
+      expect(after.status).toBe(WalletStatus.funded);
+      expect(after.pending_broadcast).toMatch(/^forward:/);
+      expect(mockRpc.sendToAddress).toHaveBeenCalledTimes(1);
+    });
+
     it('carries the burned budget forward when exhausted forward retries escalate to error', async () => {
       const { config } = await import('../../../src/config');
       const farInThePast = new Date(Date.now() - 1000 * 60 * 60).toISOString();
@@ -462,7 +544,7 @@ describe('WalletFundedProcessorService', () => {
         refund_attempts: config.FORWARD_RETRY_MAX_ATTEMPTS - 1,
         updated_at: farInThePast,
       });
-      mockRpc.sendToAddress.mockRejectedValueOnce(new Error('still insufficient'));
+      mockRpc.sendToAddress.mockRejectedValueOnce(new RPCError('Insufficient funds', -6));
 
       await service.processFunded();
 
@@ -494,7 +576,7 @@ describe('WalletFundedProcessorService', () => {
         created_at: longAgo,
         updated_at: longAgo,
       });
-      mockRpc.sendToAddress.mockRejectedValueOnce(new Error('still insufficient'));
+      mockRpc.sendToAddress.mockRejectedValueOnce(new RPCError('Insufficient funds', -6));
 
       await service.processFunded();
       let after = await readWallet(row.id);
@@ -721,6 +803,111 @@ describe('WalletFundedProcessorService', () => {
         action: 'tx_out',
         newStatus: 'txhash_456',
       }));
+    });
+  });
+
+  describe('deposit no longer confirmed', () => {
+    const fundedRow = () => insertWallet({
+      address: WALLET_ADDR,
+      recipient: RECIPIENT_ADDR,
+      status: WalletStatus.funded,
+      amount_required: BigInt(1_000_000_000),
+      amount_recieved: BigInt(1_000_000_000),
+    });
+
+    it('holds the payout while the address covers less than the recorded amount', async () => {
+      const row = await fundedRow();
+      mockRpc.getReceivedByAddress.mockResolvedValue(4);
+      const errorSpy = vi.spyOn(log, 'error');
+
+      await service.processFunded();
+      await service.processFunded();
+
+      expect(mockRpc.sendToAddress).not.toHaveBeenCalled();
+      expect(mockRpc.sendMany).not.toHaveBeenCalled();
+      const after = await readWallet(row.id);
+      expect(after.status).toBe(WalletStatus.funded);
+      expect(after.pending_broadcast).toBeNull();
+      const alerts = errorSpy.mock.calls.filter(([m]) => String(m).includes('only 400000000 is confirmed'));
+      expect(alerts).toHaveLength(1);
+      errorSpy.mockRestore();
+    });
+
+    it('pays out once the deposit is confirmed again', async () => {
+      const row = await fundedRow();
+      mockRpc.getReceivedByAddress.mockResolvedValueOnce(4).mockResolvedValue(10);
+
+      await service.processFunded();
+      expect(mockRpc.sendToAddress).not.toHaveBeenCalled();
+      await service.processFunded();
+
+      expect(mockRpc.sendToAddress).toHaveBeenCalledTimes(1);
+      expect((await readWallet(row.id)).status).toBe(WalletStatus.processed);
+    });
+
+    it('parks an uncovered wallet in error past its deadline so the rescue can refund it', async () => {
+      const longAgo = new Date(Date.now() - 1000 * 60 * 60 * 24).toISOString();
+      const row = await insertWallet({
+        address: WALLET_ADDR,
+        recipient: RECIPIENT_ADDR,
+        status: WalletStatus.funded,
+        amount_required: BigInt(1_000_000_000),
+        amount_recieved: BigInt(1_000_000_000),
+        lifespan_seconds: 60,
+        created_at: longAgo,
+        updated_at: longAgo,
+      });
+      mockRpc.getReceivedByAddress.mockResolvedValue(4);
+
+      await service.processFunded();
+
+      let after = await readWallet(row.id);
+      expect(after.status).toBe(WalletStatus.error);
+      expect(after.refund_attempts).toBe(BigInt(1));
+      expect(mockRpc.sendToAddress).not.toHaveBeenCalled();
+      expect(mockEmit).toHaveBeenCalledWith('log', expect.objectContaining({
+        walletId: Number(row.id),
+        newStatus: WalletStatus.error,
+        detail: expect.stringContaining('400000000 of 1000000000 halford confirmed'),
+      }));
+
+      await db
+        .updateTable('wallets')
+        .set({ updated_at: new Date(Date.now() - 1000 * 60 * 60 * 2).toISOString() })
+        .where('id', '=', row.id)
+        .execute();
+      await new WalletsServiceClass().expireWallets();
+      after = await readWallet(row.id);
+      expect(after.status).toBe(WalletStatus.expired);
+    });
+
+    it('parks the wallet in error when the re-check keeps failing past its deadline', async () => {
+      const longAgo = new Date(Date.now() - 1000 * 60 * 60 * 24).toISOString();
+      const row = await insertWallet({
+        address: WALLET_ADDR,
+        recipient: RECIPIENT_ADDR,
+        status: WalletStatus.funded,
+        amount_required: BigInt(1_000_000_000),
+        amount_recieved: BigInt(1_000_000_000),
+        lifespan_seconds: 60,
+        created_at: longAgo,
+      });
+      mockRpc.getReceivedByAddress.mockRejectedValue(new RPCError('Loading block index...', -28));
+
+      await service.processFunded();
+
+      expect((await readWallet(row.id)).status).toBe(WalletStatus.error);
+      expect(mockRpc.sendToAddress).not.toHaveBeenCalled();
+    });
+
+    it('skips the wallet for this tick when the re-check fails', async () => {
+      await fundedRow();
+      mockRpc.getReceivedByAddress.mockRejectedValue(new RPCError('Loading block index...', -28));
+
+      await service.processFunded();
+
+      expect(mockRpc.sendToAddress).not.toHaveBeenCalled();
+      expect(mockRpc.setTXfee).not.toHaveBeenCalled();
     });
   });
 

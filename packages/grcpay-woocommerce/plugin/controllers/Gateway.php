@@ -518,7 +518,7 @@ class WC_Grcpay_Gateway extends WC_Payment_Gateway
             wp_send_json([
                 'is_paid' => $is_paid,
                 'is_pending' => $is_pending,
-                'cancelled' => $cancelled,
+                'cancelled' => $cancelled ? 1 : 0,
                 'coin' => strtoupper(self::CURRENCY),
                 'crypto_total' => $crypto_total,
                 'already_paid' => Helper::sig_fig($already_paid, 6),

@@ -56,6 +56,10 @@ interface WalletsTable {
   // In the single-sender case this equals overpayment - MIN_FEE.
   refund_amount: bigint | null;
 
+  // Gross confirmed receipts the expired refund covered. NULL for refunds
+  // made before this column existed; their amount_recieved may be stale.
+  expired_refund_received: bigint | null;
+
   // Dimension flag for the wallet lifecycle. 'checkout' is the current
   // single-order merchant payment flow (default). Future modes — most
   // notably 'crowdfunding' — will branch settlement and refund
@@ -101,6 +105,12 @@ interface WalletsTable {
   // Format: `<type>:<wallet_id>:<extra>:<unix_ts>` (see the
   // pending_broadcast migration for the type set).
   pending_broadcast: string | null;
+
+  // A WalletHold value: `none` for an ordinary wallet, `held` to park
+  // it in `held` once funded instead of forwarding, `released` once it
+  // is back on the normal forward path (no longer cancellable). Only
+  // ever other than `none` together with a recipient.
+  hold: ColumnType<bigint, bigint | undefined, bigint>;
 
   created_at: IsoDateTime;
   updated_at: IsoDateTime;

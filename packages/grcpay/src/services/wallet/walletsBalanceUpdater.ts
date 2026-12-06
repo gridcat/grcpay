@@ -33,7 +33,11 @@ export class WalletsBalanceUpdaterServiceClass {
       // (payment seen on-chain but not yet MIN_CONFIRMATIONS deep)
       // are still waiting for balance updates. Excluding confirming
       // here would leave its pending→confirmed transition blind.
-      .where('status', 'in', [WalletStatus.new, WalletStatus.confirming])
+      // `held` is followed too, for the amounts only (release and
+      // cancel own its status). A hold can last days, and a deposit
+      // that arrives or gets reorged away in the meantime has to be on
+      // the row by the time the wallet is released or refunded.
+      .where('status', 'in', [WalletStatus.new, WalletStatus.confirming, WalletStatus.held])
       .execute();
     if (!openWallets.length) return;
 
@@ -99,7 +103,7 @@ export class WalletsBalanceUpdaterServiceClass {
         updated_at: now(),
       })
       .where('id', '=', wallet.id)
-      .where('status', 'in', [WalletStatus.new, WalletStatus.confirming])
+      .where('status', 'in', [WalletStatus.new, WalletStatus.confirming, WalletStatus.held])
       .executeTakeFirst();
     if (!result.numUpdatedRows || Number(result.numUpdatedRows) === 0) {
       // Concurrent writer flipped the row to a terminal status — the

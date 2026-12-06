@@ -201,6 +201,10 @@ interface Config {
   // which CoinGecko rate-limits per IP and has begun closing endpoint
   // by endpoint.
   COINGECKO_API_KEY?: string;
+  // Shared secret a caller sends as `x-hold-key` to create a held
+  // wallet (`hold: true`). Unset means nobody can: a public instance
+  // must not park strangers' money.
+  HOLD_KEY?: string;
 }
 
 /**
@@ -254,6 +258,7 @@ nconf
       'WEBHOOK_TIMEOUT_MS',
       'WEBHOOK_SECRET_KEY',
       'COINGECKO_API_KEY',
+      'HOLD_KEY',
     ],
     // nconf stores env values as strings. Parse the numeric settings
     // so downstream code can do arithmetic on them without Number(...)

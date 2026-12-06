@@ -1,4 +1,5 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { RPCError } from 'gridcoin-rpc/dist/Errors/RpcError';
 import { WalletLatePaymentProcessorServiceClass } from '../../../src/services/wallet/walletLatePaymentProcessorService';
 import { WalletStatus } from '../../../src/models/Wallet';
 import { createMockRpc } from '../../helpers/mocks';
@@ -110,6 +111,37 @@ describe('WalletLatePaymentProcessorService', () => {
     }));
   });
 
+  it('leaves a legacy expired refund with an unknown receipt baseline for reconciliation', async () => {
+    const row = await insertWallet({
+      address: WALLET_ADDR,
+      status: WalletStatus.refunded,
+      tx_out: 'original_refund',
+      refund_amount: BigInt(499_900_000),
+    });
+    mockRpc.getReceivedByAddress.mockResolvedValue(7);
+    wireFindSender(mockRpc, 2);
+
+    await service.processLatePayments();
+
+    expect(mockRpc.sendToAddress).not.toHaveBeenCalled();
+    expect(await readWallet(row.id)).toEqual(row);
+  });
+
+  it('uses the balance persisted by a successful late refund on a legacy refunded wallet', async () => {
+    await insertWallet({
+      address: WALLET_ADDR,
+      status: WalletStatus.refunded,
+      tx_out: 'original_refund',
+      refund_tx: 'previous_late_refund',
+      amount_recieved: BigInt(700_000_000),
+    });
+    mockRpc.getReceivedByAddress.mockResolvedValue(8);
+    wireFindSender(mockRpc, 1);
+
+    await service.processLatePayments();
+    expect(mockRpc.sendToAddress).toHaveBeenCalledExactlyOnceWith(SENDER_ADDR, 0.999);
+  });
+
   it('accumulates late refund amounts when refund_tx is already set', async () => {
     const row = await insertWallet({
       address: WALLET_ADDR,
@@ -175,13 +207,32 @@ describe('WalletLatePaymentProcessorService', () => {
     });
     mockRpc.getReceivedByAddress.mockResolvedValue(12);
     wireFindSender(mockRpc, 2);
-    mockRpc.sendToAddress.mockRejectedValue(new Error('wallet is locked'));
+    mockRpc.sendToAddress.mockRejectedValue(new RPCError('Error: Please enter the wallet passphrase with walletpassphrase first.', -13));
 
     await service.processLatePayments();
 
     const after = await readWallet(row.id);
     expect(after.amount_recieved).toBe(BigInt(1_000_000_000));
     expect(after.refund_attempts).toBe(BigInt(1));
+  });
+
+  it('keeps the late-refund marker and does not resend when the reply is lost', async () => {
+    const row = await insertWallet({
+      address: WALLET_ADDR,
+      status: WalletStatus.processed,
+      amount_recieved: BigInt(1_000_000_000),
+      refund_attempts: 0,
+    });
+    mockRpc.getReceivedByAddress.mockResolvedValue(12);
+    wireFindSender(mockRpc, 2);
+    mockRpc.sendToAddress.mockRejectedValueOnce(Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }));
+
+    await service.processLatePayments();
+    await service.processLatePayments();
+
+    const after = await readWallet(row.id);
+    expect(after.pending_broadcast).not.toBeNull();
+    expect(mockRpc.sendToAddress).toHaveBeenCalledTimes(1);
   });
 
   it('gives up and bumps amount_recieved after MAX_REFUND_ATTEMPTS failures', async () => {
@@ -195,7 +246,7 @@ describe('WalletLatePaymentProcessorService', () => {
     });
     mockRpc.getReceivedByAddress.mockResolvedValue(12);
     wireFindSender(mockRpc, 2);
-    mockRpc.sendToAddress.mockRejectedValue(new Error('still locked'));
+    mockRpc.sendToAddress.mockRejectedValue(new RPCError('Error: Please enter the wallet passphrase with walletpassphrase first.', -13));
 
     await service.processLatePayments();
 

@@ -1,6 +1,6 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WalletsBalanceUpdaterServiceClass } from '../../../src/services/wallet/walletsBalanceUpdater';
-import { WalletStatus } from '../../../src/models/Wallet';
+import { WalletHold, WalletStatus } from '../../../src/models/Wallet';
 import { createMockRpc } from '../../helpers/mocks';
 import { db } from '../../../src/lib/db';
 import { setupTestDb, truncateAll, insertWallet } from '../../helpers/db';
@@ -59,6 +59,29 @@ describe('WalletsBalanceUpdaterService', () => {
       .executeTakeFirstOrThrow();
     expect(updated.amount_recieved).toBe(BigInt(500_000_000));
     expect(updated.amount_pending).toBe(BigInt(0));
+  });
+
+  // A hold lasts days: a deposit that lands (or is reorged away) in the
+  // meantime must be on the row when the wallet is released or refunded,
+  // or the late-payment sweep refunds it a second time.
+  it('keeps following a held wallet, amounts only', async () => {
+    const row = await insertWallet({
+      address: 'Sheld_addr_567890abcdefghijklmnopq',
+      amount_recieved: BigInt(1_000_000_000),
+      status: WalletStatus.held,
+      hold: WalletHold.held,
+    });
+    mockRpc.getReceivedByAddress.mockResolvedValue(12);
+
+    await service.updateBalances();
+
+    const updated = await db
+      .selectFrom('wallets')
+      .select(['amount_recieved', 'status'])
+      .where('id', '=', row.id)
+      .executeTakeFirstOrThrow();
+    expect(updated.amount_recieved).toBe(BigInt(1_200_000_000));
+    expect(updated.status).toBe(WalletStatus.held);
   });
 
   it('records the pending delta when 0-conf exceeds confirmed', async () => {

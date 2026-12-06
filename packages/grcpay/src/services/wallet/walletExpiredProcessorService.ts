@@ -9,7 +9,7 @@ import { findAllSenders } from './senderLookup';
 import { recordTxFee } from './txFee';
 import { canRetryRefund } from '../../lib/refundBackoff';
 import { grc2halford, halford2grc, MIN_FEE_HALFORD as minFeeHalford } from '../../lib/nomination';
-import { TimeoutError } from '../../lib/withTimeout';
+import { sendMayHaveCommitted } from '../../lib/sendFailure';
 import type { WalletRow } from '../../lib/database';
 
 const ZERO = BigInt(0);
@@ -44,7 +44,7 @@ export class WalletExpiredProcessorServiceClass {
       // churn through deferOrError → setTerminal(error). The marker
       // also gates against re-broadcasting any sender whose previous
       // sendToAddress may have committed before the RPC reply was
-      // dropped (TimeoutError path).
+      // lost (see sendMayHaveCommitted).
       .where('pending_broadcast', 'is', null)
       .execute();
     if (!expiredWallets.length) return;
@@ -128,7 +128,8 @@ export class WalletExpiredProcessorServiceClass {
       return;
     }
 
-    if (grc2halford(confirmedGrc) <= ZERO) {
+    const confirmedHalford = grc2halford(confirmedGrc);
+    if (confirmedHalford <= ZERO) {
       // Don't terminalize on a daemon we already know is flaky:
       // setTXfee threw at the top of the tick, the daemon might be
       // mid-rescan or otherwise returning silent-zero getReceived
@@ -179,6 +180,23 @@ export class WalletExpiredProcessorServiceClass {
       return;
     }
 
+    // Balance and senders come from separate reads, so they can disagree.
+    const senderTotal = senders.reduce((sum, sender) => sum + sender.amountHalford, ZERO);
+    if (senderTotal > confirmedHalford) {
+      await this.deferOrError(wallet, attempts, 'sender contributions exceed confirmed receipts');
+      return;
+    }
+    const partial = senderTotal < confirmedHalford;
+    if (partial) {
+      // A lagging indexer or one failed RPC can hide a confirmed sender, so
+      // use the whole retry budget before paying out only part of it.
+      const attemptsLeft = attempts + 1 < config.MAX_REFUND_ATTEMPTS;
+      if (attemptsLeft || senders.every((s) => s.amountHalford <= minFeeHalford)) {
+        await this.deferOrError(wallet, attempts, 'some confirmed receipts still lack a sender');
+        return;
+      }
+    }
+
     // SIGKILL-SAFETY: single batch marker spans the entire multi-
     // sender broadcast loop AND the finishWithRefundTx persist. With
     // a per-sender marker (the prior design), after the last sender's
@@ -192,7 +210,11 @@ export class WalletExpiredProcessorServiceClass {
     const batchMarker = `expired_refund_batch:${wallet.id}:${Date.now()}`;
     const batchClaim = await db
       .updateTable('wallets')
-      .set({ pending_broadcast: batchMarker, updated_at: now() })
+      .set({
+        pending_broadcast: batchMarker,
+        updated_at: now(),
+        ...(partial ? { refund_attempts: BigInt(attempts + 1) } : {}),
+      })
       .where('id', '=', wallet.id)
       .where('pending_broadcast', 'is', null)
       .where('status', '=', WalletStatus.expired)
@@ -207,12 +229,13 @@ export class WalletExpiredProcessorServiceClass {
 
     let firstRefundTx: string | null = null;
     let totalRefundedHalford = ZERO;
+    let accountedHalford = ZERO;
     let anyAttempted = false;
-    let anyFailed = false;
-    let timeoutSeen = false;
+    let uncertainSend = false;
 
     for (const sender of senders) {
       if (sender.amountHalford <= minFeeHalford) {
+        accountedHalford += sender.amountHalford;
         log.info(
           `Skipping dust refund of ${sender.amountHalford} halford to `
           + `${sender.address} for wallet ${addr} `
@@ -227,6 +250,7 @@ export class WalletExpiredProcessorServiceClass {
       try {
         // eslint-disable-next-line no-await-in-loop
         const tx = await this.grcRpc.sendToAddress(sender.address, refundAmountGrc);
+        accountedHalford += sender.amountHalford;
         totalRefundedHalford += refundHalford;
         if (!firstRefundTx) firstRefundTx = tx;
         log.info(
@@ -241,25 +265,24 @@ export class WalletExpiredProcessorServiceClass {
         // eslint-disable-next-line no-await-in-loop
         await recordTxFee(this.grcRpc, Number(wallet.id), tx);
       } catch (e) {
-        // Timeout-after-commit: daemon may have committed this send
-        // even though the RPC reply was lost. We can't safely call
+        // The daemon may have committed this send even though the RPC
+        // reply was lost. We can't safely call
         // findAllSenders again next tick without risk of double-paying
         // this sender, so leave the batch marker in place and force
         // operator reconciliation.
-        if (e instanceof TimeoutError) {
+        if (sendMayHaveCommitted(e)) {
           log.error(
             `CRITICAL: expired refund sendToAddress to ${sender.address} for `
-            + `${addr} timed out — daemon may have committed. Batch marker `
+            + `${addr} failed (${e}); the daemon may have committed. Batch marker `
             + `${batchMarker} left in place for operator reconciliation.`,
           );
-          timeoutSeen = true;
+          uncertainSend = true;
           break;
         }
         log.error(
           `Failed to refund ${refundAmountGrc} GRC to ${sender.address} `
           + `for wallet ${addr}: ${e}`,
         );
-        anyFailed = true;
       }
     }
 
@@ -267,12 +290,12 @@ export class WalletExpiredProcessorServiceClass {
     // will surface it. processExpired's marker filter keeps the next tick
     // from re-entering, which would risk double-refunding any sender whose
     // broadcast may have committed.
-    if (timeoutSeen) return;
+    if (uncertainSend) return;
 
     if (!anyAttempted) {
       // Every sender was below the dust threshold — nothing to do.
       // Clear the batch marker as part of the terminalization.
-      await this.setTerminal(wallet, WalletStatus.norefund);
+      await this.setTerminal(wallet, WalletStatus.norefund, confirmedHalford);
       return;
     }
     if (!firstRefundTx) {
@@ -299,9 +322,10 @@ export class WalletExpiredProcessorServiceClass {
     // way we record the first tx that went out.
     await this.finishWithRefundTx(
       wallet,
-      anyFailed ? WalletStatus.error : WalletStatus.refunded,
       firstRefundTx,
       totalRefundedHalford,
+      confirmedHalford,
+      accountedHalford,
     );
   }
 
@@ -317,7 +341,7 @@ export class WalletExpiredProcessorServiceClass {
       return;
     }
     if (grc2halford(totalGrc) <= ZERO) {
-      await this.setTerminal(wallet, WalletStatus.norefund);
+      await this.setTerminal(wallet, WalletStatus.norefund, ZERO);
       return;
     }
     log.info(
@@ -337,10 +361,13 @@ export class WalletExpiredProcessorServiceClass {
   // decision.
   private async finishWithRefundTx(
     wallet: WalletRow,
-    status: WalletStatus.refunded | WalletStatus.error,
     refundTx: string,
     totalRefundedHalford: bigint,
+    confirmedHalford: bigint,
+    accountedHalford: bigint,
   ): Promise<void> {
+    const outstanding = confirmedHalford - accountedHalford;
+    const status = outstanding > ZERO ? WalletStatus.error : WalletStatus.refunded;
     // Status-guarded so a concurrent writer that flipped the row out
     // from under us between our SELECT and now (e.g. an operator
     // admin script parking it in `error`) isn't silently clobbered.
@@ -355,6 +382,8 @@ export class WalletExpiredProcessorServiceClass {
         status,
         tx_out: refundTx,
         refund_amount: totalRefundedHalford,
+        amount_recieved: confirmedHalford,
+        expired_refund_received: accountedHalford,
         ...(status === WalletStatus.refunded ? { refund_attempts: ZERO } : {}),
         pending_broadcast: null,
         updated_at: now(),
@@ -381,6 +410,9 @@ export class WalletExpiredProcessorServiceClass {
       action: 'status',
       oldStatus: WalletStatus.expired,
       newStatus: status,
+      detail: outstanding > ZERO
+        ? `Partial expired refund: ${outstanding} halford left to reconcile.`
+        : undefined,
     });
   }
 
@@ -434,7 +466,11 @@ export class WalletExpiredProcessorServiceClass {
     );
   }
 
-  private async setTerminal(wallet: WalletRow, status: WalletStatus): Promise<void> {
+  private async setTerminal(
+    wallet: WalletRow,
+    status: WalletStatus,
+    confirmedHalford?: bigint,
+  ): Promise<void> {
     // Reset refund_attempts only on success terminals. On `error` keep
     // the count so operators can distinguish "errored on first try"
     // from "burned the full retry budget" by inspecting the row
@@ -448,6 +484,7 @@ export class WalletExpiredProcessorServiceClass {
       .set({
         status,
         ...(resetAttempts ? { refund_attempts: ZERO } : {}),
+        ...(confirmedHalford === undefined ? {} : { amount_recieved: confirmedHalford }),
         pending_broadcast: null,
         updated_at: now(),
       })
