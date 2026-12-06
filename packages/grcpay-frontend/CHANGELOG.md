@@ -1,3 +1,10 @@
+# [grcpay-frontend-v1.4.1](https://github.com/gridcat/grcpay/compare/grcpay-frontend-v1.4.0...grcpay-frontend-v1.4.1) (2026-12-06)
+
+
+### Bug Fixes
+
+* **deps:** bump next to 16.4.6 in grcpay-frontend ([22a5cee](https://github.com/gridcat/grcpay/commit/22a5cee5d2a73880dc19ac522424512391cb1bb3))
+
 # [grcpay-frontend-v1.4.0](https://github.com/gridcat/grcpay/compare/grcpay-frontend-v1.3.4...grcpay-frontend-v1.4.0) (2026-11-11)
 
 
