@@ -115,6 +115,9 @@ export class WebhookDispatcherServiceClass {
           maxRedirects: 0, // a 3xx is a misconfigured receiver → treat as failure
           transformRequest: [(d) => d], // send row.payload string untouched
           validateStatus: () => true, // we interpret the status ourselves
+          // Only the status matters. Stream the body and drop it unread, so a
+          // receiver can't exhaust memory with a huge or compressed reply.
+          responseType: 'stream',
           httpAgent: new http.Agent({ lookup }),
           httpsAgent: new https.Agent({ lookup }),
         }),
@@ -122,6 +125,7 @@ export class WebhookDispatcherServiceClass {
         'Webhook delivery',
         controller,
       );
+      response.data?.destroy();
 
       if (response.status >= 200 && response.status < 300) {
         await db

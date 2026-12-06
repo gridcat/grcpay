@@ -93,6 +93,17 @@ describe('WebhookDispatcherService', () => {
     expect(row.attempts).toBe(BigInt(1));
   });
 
+  it('streams the response and discards the body unread', async () => {
+    await seed();
+    const destroy = vi.fn();
+    mockedPost.mockResolvedValue({ status: 200, data: { destroy } });
+
+    await service.dispatchDue();
+
+    expect(mockedPost.mock.calls[0][2]).toMatchObject({ responseType: 'stream' });
+    expect(destroy).toHaveBeenCalledOnce();
+  });
+
   it('signs the exact body with HMAC-SHA256 over "<ts>.<event_id>.<attempt>.<body>"', async () => {
     const { payload } = await seed();
     mockedPost.mockResolvedValue({ status: 200 });
