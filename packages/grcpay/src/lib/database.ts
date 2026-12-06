@@ -56,6 +56,10 @@ interface WalletsTable {
   // In the single-sender case this equals overpayment - MIN_FEE.
   refund_amount: bigint | null;
 
+  // Gross confirmed receipts the expired refund covered. NULL for refunds
+  // made before this column existed; their amount_recieved may be stale.
+  expired_refund_received: bigint | null;
+
   // Dimension flag for the wallet lifecycle. 'checkout' is the current
   // single-order merchant payment flow (default). Future modes — most
   // notably 'crowdfunding' — will branch settlement and refund

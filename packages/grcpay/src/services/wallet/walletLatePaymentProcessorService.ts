@@ -88,6 +88,18 @@ export class WalletLatePaymentProcessorServiceClass {
     if (delta <= BigInt(0)) {
       return;
     }
+    // amount_recieved is only a safe baseline if a live balance read wrote
+    // it. Two writers do: an expired refund, which also sets
+    // expired_refund_received, and a late refund, which also sets refund_tx.
+    // Expired refunds from before that column set neither.
+    if (wallet.status === WalletStatus.refunded
+      && wallet.expired_refund_received === null && wallet.refund_tx === null) {
+      log.error(
+        `Legacy refund for ${wallet.address} has unverified gross receipts. `
+        + 'Reconcile the expired refund baseline before processing late payments.',
+      );
+      return;
+    }
     log.info(
       `Late payment detected on ${wallet.address}: ${delta} halford over previously `
       + `recorded ${wallet.amount_recieved}`,

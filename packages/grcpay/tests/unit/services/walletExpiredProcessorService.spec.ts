@@ -1,5 +1,14 @@
-import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
 import { WalletExpiredProcessorServiceClass } from '../../../src/services/wallet/walletExpiredProcessorService';
+import { WalletLatePaymentProcessorServiceClass } from '../../../src/services/wallet/walletLatePaymentProcessorService';
+import { WalletsService } from '../../../src/services/wallet/walletsService';
 import { WalletStatus } from '../../../src/models/Wallet';
 import { createMockRpc } from '../../helpers/mocks';
 import { db } from '../../../src/lib/db';
@@ -132,6 +141,22 @@ describe('WalletExpiredProcessorService', () => {
       expect(after.tx_out).toBe('refund_txid_123');
       expect(after.refund_amount).toBe(BigInt(499_900_000));
       expect(after.refund_attempts).toBe(BigInt(0));
+      expect(after.amount_recieved).toBe(BigInt(500_000_000));
+      expect(after.expired_refund_received).toBe(after.amount_recieved);
+
+      const lateSweep = new WalletLatePaymentProcessorServiceClass(mockRpc as never);
+      await lateSweep.processLatePayments();
+      expect(mockRpc.sendToAddress).toHaveBeenCalledTimes(1);
+
+      wireBalance(mockRpc, 7);
+      wireTwoSenders(mockRpc, WALLET_ADDR,
+        { sender: SENDER_A, amount: 5, time: 1000 },
+        { sender: SENDER_B, amount: 2, time: 2000 });
+      await lateSweep.processLatePayments();
+      await lateSweep.processLatePayments();
+      expect(mockRpc.sendToAddress).toHaveBeenCalledTimes(2);
+      expect(mockRpc.sendToAddress).toHaveBeenLastCalledWith(SENDER_B, 1.999);
+      expect((await readWallet(row.id)).amount_recieved).toBe(BigInt(700_000_000));
     });
 
     it('does NOT terminalize while the inbound payment is still unconfirmed', async () => {
@@ -204,6 +229,126 @@ describe('WalletExpiredProcessorService', () => {
   });
 
   describe('refund mechanics', () => {
+    it('defers before broadcasting when the sender total exceeds live receipts', async () => {
+      const row = await insertWallet({ address: WALLET_ADDR, status: WalletStatus.expired });
+      wireBalance(mockRpc, 5);
+      wireSingleSender(mockRpc, WALLET_ADDR, SENDER_A, 6);
+
+      await service.processExpired();
+
+      expect(mockRpc.sendToAddress).not.toHaveBeenCalled();
+      const after = await readWallet(row.id);
+      expect(after.status).toBe(WalletStatus.expired);
+      expect(after.expired_refund_received).toBeNull();
+    });
+
+    it.each(['RPC timeout', 'index lag'])('retries a partial lookup after %s and refunds both senders', async (cause) => {
+      const row = await insertWallet({ address: WALLET_ADDR, status: WalletStatus.expired });
+      wireBalance(mockRpc, 8);
+      wireTwoSenders(mockRpc, WALLET_ADDR,
+        { sender: SENDER_A, amount: 5, time: 1000 },
+        { sender: SENDER_B, amount: 3, time: 2000 });
+      const deposit = {
+        wallet_id: row.id, observed_at: HOUR_AGO, time: BigInt(1000), sender_address: null,
+      };
+      if (cause === 'index lag') {
+        await db.insertInto('incoming_txs').values({
+          ...deposit, txid: 'tx_a', amount_halford: BigInt(500_000_000),
+        }).execute();
+      } else {
+        mockRpc.getTransaction.mockResolvedValueOnce({ confirmations: config.MIN_CONFIRMATIONS })
+          .mockRejectedValueOnce(new Error('RPC timed out'));
+      }
+
+      await service.processExpired();
+      await service.processExpired(); // backoff window still open
+      expect(mockRpc.sendToAddress).not.toHaveBeenCalled();
+      expect(await readWallet(row.id)).toMatchObject({
+        status: WalletStatus.expired, refund_attempts: BigInt(1), tx_out: null, pending_broadcast: null,
+      });
+
+      if (cause === 'index lag') {
+        await db.insertInto('incoming_txs').values({
+          ...deposit, txid: 'tx_b', amount_halford: BigInt(300_000_000),
+        }).execute();
+      }
+      await db.updateTable('wallets').set({ updated_at: HOUR_AGO }).where('id', '=', row.id).execute();
+      await service.processExpired();
+
+      expect(mockRpc.sendToAddress).toHaveBeenCalledTimes(2);
+      expect(mockRpc.sendToAddress).toHaveBeenCalledWith(SENDER_A, 4.999);
+      expect(mockRpc.sendToAddress).toHaveBeenCalledWith(SENDER_B, 2.999);
+      expect(await readWallet(row.id)).toMatchObject({
+        status: WalletStatus.refunded, refund_attempts: BigInt(0), expired_refund_received: BigInt(800_000_000),
+      });
+    });
+
+    it('pays the identified sender once on the final attempt and records the unmatched remainder', async () => {
+      const row = await insertWallet({
+        address: WALLET_ADDR, status: WalletStatus.expired, lifespan_seconds: 60, created_at: HOUR_AGO,
+        refund_attempts: config.MAX_REFUND_ATTEMPTS - 2, updated_at: HOUR_AGO,
+      });
+      wireBalance(mockRpc, 9);
+      wireTwoSenders(mockRpc, WALLET_ADDR,
+        { sender: SENDER_A, amount: 6, time: 1000 },
+        { sender: WALLET_ADDR, amount: 3, time: 2000 }); // no identifiable external sender
+
+      await service.processExpired();
+      expect(mockRpc.sendToAddress).not.toHaveBeenCalled();
+      expect((await readWallet(row.id)).refund_attempts).toBe(BigInt(config.MAX_REFUND_ATTEMPTS - 1));
+      await db.updateTable('wallets').set({ updated_at: HOUR_AGO }).where('id', '=', row.id).execute();
+      await service.processExpired();
+      await db.updateTable('wallets').set({ updated_at: HOUR_AGO }).where('id', '=', row.id).execute();
+      await WalletsService.expireWallets();
+      await service.processExpired();
+      await new WalletLatePaymentProcessorServiceClass(mockRpc as never).processLatePayments();
+
+      expect(mockRpc.sendToAddress).toHaveBeenCalledExactlyOnceWith(SENDER_A, 5.999);
+      const after = await readWallet(row.id);
+      expect(after.status).toBe(WalletStatus.error);
+      expect(after.refund_attempts).toBe(BigInt(config.MAX_REFUND_ATTEMPTS));
+      expect(after.tx_out).toBe('txid_abc123');
+      expect(after.refund_amount).toBe(BigInt(599_900_000));
+      expect(after.amount_recieved).toBe(BigInt(900_000_000));
+      expect(after.expired_refund_received).toBe(BigInt(600_000_000));
+    });
+
+    it('keeps an unmatched balance retryable when the only identified contribution is dust', async () => {
+      const row = await insertWallet({ address: WALLET_ADDR, status: WalletStatus.expired });
+      wireBalance(mockRpc, 3.0005);
+      wireSingleSender(mockRpc, WALLET_ADDR, SENDER_A, 0.0005);
+
+      await service.processExpired();
+
+      expect(mockRpc.sendToAddress).not.toHaveBeenCalled();
+      const after = await readWallet(row.id);
+      expect(after.status).toBe(WalletStatus.expired);
+      expect(after.pending_broadcast).toBeNull();
+    });
+
+    it('refunds both outputs to an address when the index retained only one', async () => {
+      const row = await insertWallet({ address: WALLET_ADDR, status: WalletStatus.expired });
+      await db.insertInto('incoming_txs').values({
+        wallet_id: row.id, txid: 'incoming_tx', time: BigInt(1000), observed_at: HOUR_AGO,
+        amount_halford: BigInt(300_000_000), sender_address: SENDER_A,
+      }).execute();
+      wireBalance(mockRpc, 7);
+      wireSingleSender(mockRpc, WALLET_ADDR, SENDER_A, 3);
+      mockRpc.getTransaction.mockResolvedValue({
+        confirmations: config.MIN_CONFIRMATIONS,
+        details: [
+          { category: 'receive', address: WALLET_ADDR, amount: 3 },
+          { category: 'receive', address: WALLET_ADDR, amount: 4 },
+          { category: 'receive', address: SENDER_B, amount: 8 },
+        ],
+      });
+
+      await service.processExpired();
+
+      expect(mockRpc.sendToAddress).toHaveBeenCalledExactlyOnceWith(SENDER_A, 6.999);
+      expect((await readWallet(row.id)).status).toBe(WalletStatus.refunded);
+    });
+
     it('refunds the full received amount minus fee to a single sender', async () => {
       const row = await insertWallet({ address: WALLET_ADDR, status: WalletStatus.expired });
       wireBalance(mockRpc, 5);
@@ -237,6 +382,7 @@ describe('WalletExpiredProcessorService', () => {
       expect(after.status).toBe(WalletStatus.refunded);
       expect(after.tx_out).toBe('refund_a_tx');
       expect(after.refund_amount).toBe(BigInt(899_800_000));
+      expect(after.amount_recieved).toBe(BigInt(900_000_000));
     });
 
     it('marks norefund when the only sender is dust-sized', async () => {
@@ -247,7 +393,9 @@ describe('WalletExpiredProcessorService', () => {
       await service.processExpired();
 
       expect(mockRpc.sendToAddress).not.toHaveBeenCalled();
-      expect((await readWallet(row.id)).status).toBe(WalletStatus.norefund);
+      const after = await readWallet(row.id);
+      expect(after.status).toBe(WalletStatus.norefund);
+      expect(after.amount_recieved).toBe(BigInt(50_000));
     });
 
     it('defers (retries) when nothing went out because every send failed', async () => {

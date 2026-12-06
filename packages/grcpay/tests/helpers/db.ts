@@ -5,6 +5,7 @@ import * as pendingBroadcast from '../../src/migrations/20260526120000_pending_b
 import * as dbLogsDetail from '../../src/migrations/20260529130000_db_logs_detail';
 import * as incomingTxsSender from '../../src/migrations/20260529140000_incoming_txs_sender';
 import * as walletHold from '../../src/migrations/20261204000000_wallet_hold';
+import * as expiredRefundReceived from '../../src/migrations/20261206000000_expired_refund_received';
 import { db, now } from '../../src/lib/db';
 import { migrateToLatest } from '../../src/lib/migrate';
 import { WalletStatus, WalletMode, WalletHold } from '../../src/models/Wallet';
@@ -52,6 +53,7 @@ export const bundledMigrations: Record<string, Migration> = {
   '20260529130000_db_logs_detail': dbLogsDetail,
   '20260529140000_incoming_txs_sender': incomingTxsSender,
   '20261204000000_wallet_hold': walletHold,
+  '20261206000000_expired_refund_received': expiredRefundReceived,
 };
 
 // Keys are the bare filenames the production FileMigrationProvider would

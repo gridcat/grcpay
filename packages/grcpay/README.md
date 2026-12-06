@@ -164,12 +164,17 @@ SQLite via [Kysely](https://kysely.dev) + [better-sqlite3](https://github.com/Wi
 | `tx_out` | TEXT, nullable | Transaction ID when funds are forwarded |
 | `refund_tx` | TEXT, nullable | Transaction ID when an overpayment refund went out |
 | `refund_amount` | INTEGER (bigint), nullable | Total halford actually refunded |
+| `expired_refund_received` | INTEGER (bigint), nullable | Gross confirmed halford the expired refund covered, counting the fee and any dust left unrefunded |
 | `mode` | TEXT | Wallet lifecycle mode (currently always `checkout`) |
 | `lifespan_seconds` | INTEGER, nullable | Per-wallet lifespan override; null = use `LIFE_SPAN` env default |
 | `token_hash` | TEXT | SHA256 of the per-wallet access token |
 | `refund_attempts` | INTEGER | Cross-cycle retry counter |
 | `created_at` | TEXT (ISO-8601) | Set by the app on insert |
 | `updated_at` | TEXT (ISO-8601) | Set by the app on every write |
+
+If the sender lookup can't account for the whole confirmed balance, the processor sends nothing and retries with backoff. On the last attempt (`MAX_REFUND_ATTEMPTS`) it refunds the senders it did find whose share is above the fee, moves the wallet to `error`, and stores the first refund transaction in `tx_out`. The amount still unaccounted for, in halford, is `amount_recieved - expired_refund_received`. Reconcile that remainder by hand against the payment and refund history. The processor never retries after a partial payout, so nobody gets refunded twice.
+
+Wallets refunded before the `expired_refund_received` column existed have no reliable receipt baseline. When a new deposit shows up on one of them, the late-payment sweep skips it and logs "unverified gross receipts". To re-enable late refunds for such a wallet, check its incoming transactions and refund history, then set both columns in a single `UPDATE`: `expired_refund_received` to the gross receipts the original refund covered, and `amount_recieved` to every gross receipt accounted for so far. Leave the new deposits out of `amount_recieved`. The sweep then refunds them, as long as the wallet is still inside `LATE_PAYMENT_WINDOW`.
 
 **`db_logs`** -- audit log, one row per state change
 | Column | Type | Description |

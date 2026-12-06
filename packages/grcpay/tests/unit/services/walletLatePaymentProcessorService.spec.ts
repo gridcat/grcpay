@@ -110,6 +110,37 @@ describe('WalletLatePaymentProcessorService', () => {
     }));
   });
 
+  it('leaves a legacy expired refund with an unknown receipt baseline for reconciliation', async () => {
+    const row = await insertWallet({
+      address: WALLET_ADDR,
+      status: WalletStatus.refunded,
+      tx_out: 'original_refund',
+      refund_amount: BigInt(499_900_000),
+    });
+    mockRpc.getReceivedByAddress.mockResolvedValue(7);
+    wireFindSender(mockRpc, 2);
+
+    await service.processLatePayments();
+
+    expect(mockRpc.sendToAddress).not.toHaveBeenCalled();
+    expect(await readWallet(row.id)).toEqual(row);
+  });
+
+  it('uses the balance persisted by a successful late refund on a legacy refunded wallet', async () => {
+    await insertWallet({
+      address: WALLET_ADDR,
+      status: WalletStatus.refunded,
+      tx_out: 'original_refund',
+      refund_tx: 'previous_late_refund',
+      amount_recieved: BigInt(700_000_000),
+    });
+    mockRpc.getReceivedByAddress.mockResolvedValue(8);
+    wireFindSender(mockRpc, 1);
+
+    await service.processLatePayments();
+    expect(mockRpc.sendToAddress).toHaveBeenCalledExactlyOnceWith(SENDER_ADDR, 0.999);
+  });
+
   it('accumulates late refund amounts when refund_tx is already set', async () => {
     const row = await insertWallet({
       address: WALLET_ADDR,

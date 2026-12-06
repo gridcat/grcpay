@@ -1,6 +1,6 @@
 import { GridcoinRPC } from 'gridcoin-rpc';
 import { log } from '../../lib/log';
-import { config } from '../../config';
+import { grc2halford } from '../../lib/nomination';
 import { db } from '../../lib/db';
 
 export interface SenderShare {
@@ -18,26 +18,10 @@ interface IncomingTx {
   amountHalford: bigint;
 }
 
-/**
- * Live confirmation depth for a tx, from the daemon. Returns 0 (i.e.
- * "treat as unconfirmed") on any RPC failure or a missing/negative
- * confirmations field. Fail-CLOSED on purpose: this gates real money
- * leaving the pooled hot wallet, so "couldn't prove it's confirmed"
- * must mean "don't refund it" rather than "assume it's fine". A
- * transient RPC hiccup just defers the refund to a later tick (the
- * refund processors already retry under backoff); the alternative —
- * refunding an unconfirmed, double-spendable deposit — drains the pool.
- */
-async function confirmationsFor(rpc: GridcoinRPC, txid: string): Promise<number> {
-  try {
-    const tx = await rpc.getTransaction(txid);
-    return typeof tx.confirmations === 'number' && tx.confirmations > 0
-      ? tx.confirmations
-      : 0;
-  } catch (e) {
-    log.warn(`Sender lookup: confirmation check failed for ${txid}, treating as unconfirmed: ${e}`);
-    return 0;
-  }
+interface WalletTxDetail {
+  category: string;
+  address?: string;
+  amount: number;
 }
 
 /**
@@ -96,16 +80,15 @@ async function loadIncoming(
   // fall back to the original daemon-side scan. 100-item window is the
   // same limitation as before — nothing gets worse for these records.
   const transactions = await rpc.listTransactions('*', 100, 0);
-  return transactions
-    .filter((tx) => tx.category === 'receive' && tx.address === walletAddress)
-    .map((tx) => ({
-      txid: tx.txid,
-      time: tx.time,
-      // listTransactions reports `amount` in GRC (positive for
-      // receives). Round to the nearest halford since GRC amounts come
-      // back as JS floats, same convention as the indexer.
-      amountHalford: BigInt(Math.round(tx.amount * config.HALFORD)),
-    }));
+  const byTxid = new Map<string, IncomingTx>();
+  for (const tx of transactions) {
+    if (tx.category !== 'receive' || tx.address !== walletAddress) continue;
+    const existing = byTxid.get(tx.txid);
+    const amount = grc2halford(tx.amount);
+    if (existing) existing.amountHalford += amount;
+    else byTxid.set(tx.txid, { txid: tx.txid, time: tx.time, amountHalford: amount });
+  }
+  return Array.from(byTxid.values());
 }
 
 /**
@@ -158,19 +141,6 @@ export async function findAllSenders(
       return [];
     }
 
-    // Drop anything below the confirmation threshold BEFORE any amount
-    // or sender attribution. Re-checked live every call so a reorg that
-    // undoes a previously-confirmed deposit is reflected immediately.
-    const incoming: IncomingTx[] = [];
-    for (const tx of allIncoming) {
-      // eslint-disable-next-line no-await-in-loop
-      const confs = await confirmationsFor(rpc, tx.txid);
-      if (confs >= minConfirmations) incoming.push(tx);
-    }
-    if (!incoming.length) {
-      return [];
-    }
-
     // Aggregate by sender address. One incoming tx can theoretically
     // have multiple inputs from different senders; we credit the first
     // non-self sender per tx (same convention as the original single-
@@ -178,22 +148,38 @@ export async function findAllSenders(
     // decoding output indices and is overkill for grcpay's use case).
     const byAddress = new Map<string, SenderShare>();
 
-    for (const tx of incoming) {
+    for (const tx of allIncoming) {
       try {
+        // gettransaction returns one receive detail per output, while an
+        // indexed row may hold only the first output to this address, so
+        // sum the details. gridcoin-rpc's type lacks the wallet-only
+        // `details` field, hence the cast.
+        // eslint-disable-next-line no-await-in-loop
+        const receipt = await rpc.getTransaction(tx.txid) as {
+          confirmations: number;
+          details?: WalletTxDetail[];
+        };
+        const depth = receipt.confirmations;
+        if (!Number.isSafeInteger(depth) || depth < Math.max(0, minConfirmations)) continue;
+        const amount = receipt.details
+          ? receipt.details.filter((d) => d.category === 'receive' && d.address === walletAddress)
+            .reduce((sum, d) => sum + grc2halford(d.amount), BigInt(0))
+          : tx.amountHalford;
+        if (amount <= BigInt(0)) continue;
         // eslint-disable-next-line no-await-in-loop
         const senderAddr = await resolveTxSender(rpc, tx.txid, walletAddress);
         if (!senderAddr) continue;
 
         const existing = byAddress.get(senderAddr);
         if (existing) {
-          existing.amountHalford += tx.amountHalford;
+          existing.amountHalford += amount;
           if (tx.time > existing.latestTime) {
             existing.latestTime = tx.time;
           }
         } else {
           byAddress.set(senderAddr, {
             address: senderAddr,
-            amountHalford: tx.amountHalford,
+            amountHalford: amount,
             latestTime: tx.time,
           });
         }
