@@ -201,4 +201,16 @@ describe('WalletCancelService', () => {
     const after = await db.selectFrom('wallets').select('status').where('id', '=', row.id).executeTakeFirstOrThrow();
     expect(after.status).toBe(WalletStatus.funded);
   });
+
+  // A refunded wallet is no longer on hold, so the API stops reporting one.
+  it.each([WalletStatus.new, WalletStatus.held])('clears the hold of a %s held wallet it refunds', async (status) => {
+    const row = await insertWallet({ status, recipient: 'Srecipient_1234567890abcdefghijkl' });
+    await db.updateTable('wallets').set({ hold: WalletHold.held }).where('id', '=', row.id).execute();
+
+    await service.cancelWallet(walletWithStatus(Number(row.id), status));
+
+    const after = await db.selectFrom('wallets').select(['status', 'hold']).where('id', '=', row.id).executeTakeFirstOrThrow();
+    expect(after.status).toBe(WalletStatus.expired);
+    expect(after.hold).toBe(WalletHold.none);
+  });
 });

@@ -108,7 +108,8 @@ interface WalletsTable {
 
   // A WalletHold value: `none` for an ordinary wallet, `held` to park
   // it in `held` once funded instead of forwarding, `released` once it
-  // is back on the normal forward path (no longer cancellable). Only
+  // is back on the normal forward path (no longer cancellable). A
+  // cancel (the refund) puts a held wallet back to `none`. Only
   // ever other than `none` together with a recipient.
   hold: ColumnType<bigint, bigint | undefined, bigint>;
 

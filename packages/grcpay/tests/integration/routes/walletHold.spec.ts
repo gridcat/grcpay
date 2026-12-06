@@ -145,5 +145,7 @@ describe('held wallets', () => {
 
     expect(res.status).toBe(204);
     expect((await statusOf(row.id)).status).toBe('expired');
+    const after = await request.get(`/wallets/${ADDRESS}`).set('X-Wallet-Token', VALID_TOKEN);
+    expect(after.body.data.attributes.hold).toBe(false);
   });
 });

@@ -138,6 +138,9 @@ export class WalletCancelServiceClass {
       .set({
         status: WalletStatus.expired,
         refund_attempts: ZERO,
+        // A refunded wallet is no longer on hold. `released` never
+        // gets here: it was refused above.
+        hold: WalletHold.none,
         updated_at: now(),
       })
       .where('id', '=', BigInt(wallet.id!))
