@@ -15,12 +15,25 @@ export enum WalletStatus {
   // mempool (reorg, replacement, fee-too-low).
   confirming = 'confirming',
   funded = 'funded',
+  // Fully paid and confirmed, but created with `hold`: the money stays
+  // in the hot wallet until the integrator releases it (→ funded, then
+  // forwarded as usual) or cancels it (→ expired, refunded to sender).
+  held = 'held',
   error = 'error',
   expired = 'expired',
   processed = 'processed',
   refunded = 'refunded',
   norefund = 'norefund',
 }
+
+// Values of the wallets.hold column. `released` (rather than going
+// back to `none`) keeps a released wallet apart from an ordinary
+// funded one, which a cancel would still be allowed to refund.
+export const WalletHold = {
+  none: BigInt(0),
+  held: BigInt(1),
+  released: BigInt(2),
+} as const;
 
 export enum WalletMode {
   checkout = 'checkout',
@@ -94,6 +107,8 @@ export class Wallet implements GenericInterface {
   // the internal marker grammar.
   public pendingBroadcast?: boolean;
 
+  public hold!: boolean;
+
   public status!: WalletStatus;
 
   public qr?: string;
@@ -116,6 +131,7 @@ export class Wallet implements GenericInterface {
     'token',
     'webhookSecret',
     'pendingBroadcast',
+    'hold',
   ];
 
   // Maps a raw DB row (snake_case, bigint id) into the camelCase
@@ -142,6 +158,9 @@ export class Wallet implements GenericInterface {
     wallet.tokenHash = row.token_hash;
     wallet.refundAttempts = Number(row.refund_attempts);
     wallet.pendingBroadcast = row.pending_broadcast !== null;
+    // Only an active hold reads true; never held and released both
+    // read false.
+    wallet.hold = row.hold === WalletHold.held;
     wallet.createdAt = new Date(row.created_at);
     wallet.updatedAt = new Date(row.updated_at);
     return wallet;

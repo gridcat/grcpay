@@ -1,4 +1,4 @@
-import { WalletMode, WalletStatus } from '../../models/Wallet';
+import { WalletHold, WalletMode, WalletStatus } from '../../models/Wallet';
 import { db, now } from '../../lib/db';
 import { config } from '../../config';
 import { canRetryRefund } from '../../lib/refundBackoff';
@@ -126,6 +126,8 @@ export class WalletsServiceClass {
         // route this row back to `funded`; loadFunded only picks up
         // checkout wallets.
         'mode',
+        // A released wallet's rescue must finish the forward too.
+        'hold',
       ])
       // `confirming` is included so a wallet stuck waiting for
       // confirmations past its lifespan still ages out and hands off
@@ -236,16 +238,23 @@ export class WalletsServiceClass {
       }
       const partiallySettled = wallet.status === WalletStatus.error
         && wallet.refund_tx !== null;
-      // A partially-settled row needs its FORWARD finished, and only
-      // the funded processor does that — and it only looks at checkout
-      // wallets. Sending a non-checkout one to `expired` instead does
+      // A released held wallet is the recipient's money: once its
+      // forward has failed, the only way out is to finish it. `expired`
+      // would refund the buyer for a payment the integrator released,
+      // which the cancel path refuses for the same wallet.
+      const released = wallet.status === WalletStatus.error
+        && wallet.hold === WalletHold.released;
+      const finishForward = partiallySettled || released;
+      // A row that needs its FORWARD finished (partially settled or
+      // released) needs the funded processor, which only looks at
+      // checkout wallets. Sending a non-checkout one to `expired` instead does
       // not help either: the expired processor's first guard sees
       // refund_tx set and parks it straight back as `error`, so the
       // pair would ping-pong once per rescue window for ever. Leave it
       // where it is and say so once, so an operator can act.
-      if (partiallySettled && wallet.mode !== WalletMode.checkout) {
+      if (finishForward && wallet.mode !== WalletMode.checkout) {
         log.error(
-          `Wallet ${wallet.id} is partially settled but mode=${wallet.mode}, which no `
+          `Wallet ${wallet.id} needs its forward finished but mode=${wallet.mode}, which no `
           + 'processor can finish. Leaving it in `error` for operator review rather '
           + 'than cycling it between error and expired.',
         );
@@ -261,7 +270,7 @@ export class WalletsServiceClass {
           .execute();
         return;
       }
-      const target = partiallySettled ? WalletStatus.funded : WalletStatus.expired;
+      const target = finishForward ? WalletStatus.funded : WalletStatus.expired;
       const result = await db
         .updateTable('wallets')
         .set({ status: target, updated_at: now() })

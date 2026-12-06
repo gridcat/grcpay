@@ -1,5 +1,5 @@
 /* eslint-disable max-classes-per-file */
-import { Wallet, WalletStatus } from '../../models/Wallet';
+import { Wallet, WalletHold, WalletStatus } from '../../models/Wallet';
 import { db, now } from '../../lib/db';
 import { log } from '../../lib/log';
 import { getEventEmitter } from '../../lib/event';
@@ -62,13 +62,21 @@ export class WalletCancelServiceClass {
     // was actually funded).
     const fresh = await db
       .selectFrom('wallets')
-      .select(['status', 'tx_out', 'refund_tx', 'pending_broadcast'])
+      .select(['status', 'tx_out', 'refund_tx', 'pending_broadcast', 'hold'])
       .where('id', '=', BigInt(wallet.id!))
       .executeTakeFirst();
 
     if (!fresh) {
       throw new WalletCancelError(
         `Wallet ${wallet.address} not found`,
+      );
+    }
+    // A released wallet's money belongs to the recipient now, even
+    // though `funded` is normally cancellable.
+    if (fresh.hold === WalletHold.released) {
+      throw new WalletCancelError(
+        `Wallet ${wallet.address} was released and can no longer be cancelled. `
+        + 'Re-GET the wallet for the current state.',
       );
     }
     if (fresh.tx_out !== null || TERMINAL_OR_SETTLED.includes(fresh.status as WalletStatus)) {
@@ -135,6 +143,10 @@ export class WalletCancelServiceClass {
       .where('id', '=', BigInt(wallet.id!))
       .where('tx_out', 'is', null)
       .where('status', '=', fresh.status)
+      // A release sets hold to `released` and leaves the status `funded`, so the
+      // status guard alone would let this cancel refund a wallet that
+      // was released to the recipient a moment ago.
+      .where('hold', '=', fresh.hold)
       .where('pending_broadcast', 'is', null)
       // Symmetric with the marker guard above: refund_tx being set
       // between the SELECT and this UPDATE means a concurrent funded-
@@ -152,8 +164,8 @@ export class WalletCancelServiceClass {
       // can tell "too late, money is settling" from "concurrent
       // cancel won".
       throw new WalletCancelError(
-        `Wallet ${wallet.address} could not be cancelled — its status changed `
-        + `from ${fresh.status} mid-request (concurrent settle or cancel). `
+        `Wallet ${wallet.address} could not be cancelled: it changed `
+        + `from ${fresh.status} mid-request (concurrent settle, release or cancel). `
         + 'Re-GET the wallet for the current state.',
       );
     }

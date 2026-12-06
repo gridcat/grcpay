@@ -45,6 +45,7 @@ export class WalletPresenter extends Presenter {
       // wallet means a broadcast is mid-flight or stalled awaiting
       // operator reconciliation.
       pendingBroadcast: instanse.pendingBroadcast ?? false,
+      hold: instanse.hold ?? false,
       createdAt: instanse.createdAt,
       updatedAt: instanse.updatedAt,
     };

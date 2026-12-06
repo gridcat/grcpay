@@ -13,6 +13,8 @@ interface WalletAttributes {
   // DNS / no ping — deliberate); the full SSRF guard runs at delivery
   // time in the dispatcher.
   webhookUrl?: string;
+  // Park the payment in `held` once funded; needs a recipient.
+  hold?: boolean;
 }
 
 export interface WalletInput {
@@ -37,10 +39,15 @@ export const WalletSchema = Joi.object<WalletData>({
   // (the amount is below the dust/fee threshold). `positive()` stays
   // first so 0 / negative still report the "positive" message.
   amountRequired: Joi.number().required().positive().min(config.MIN_FEE * 2),
-  recipient: Joi.string().optional().length(34).pattern(
-    GRC_ADDRESS_PATTERN,
-    'base58 address',
-  ),
+  recipient: Joi.string().optional().length(34)
+    .pattern(GRC_ADDRESS_PATTERN, 'base58 address')
+    .when('hold', { is: true, then: Joi.required() }),
+  // A hold only delays a forward, so it is meaningless without a
+  // recipient. Whether the caller may hold at all is up to the
+  // controller (x-hold-key).
+  // Strict, because the controller reads the posted value: the string
+  // "false" must not pass as a boolean and then count as truthy.
+  hold: Joi.boolean().strict().optional(),
   // Narrow the accepted set to the modes we actually implement today.
   // Crowdfunding will be added here (and to WalletMode) once the
   // lifecycle branch lands.

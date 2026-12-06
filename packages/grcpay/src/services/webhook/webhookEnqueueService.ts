@@ -19,6 +19,7 @@ import { DbLogMessage } from '../dbLog/dbLogService';
 const WORTHY_NEW_STATUSES: ReadonlySet<string> = new Set([
   WalletStatus.confirming,
   WalletStatus.funded,
+  WalletStatus.held,
   WalletStatus.processed,
   WalletStatus.expired,
   WalletStatus.refunded,

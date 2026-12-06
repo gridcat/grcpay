@@ -102,6 +102,12 @@ interface WalletsTable {
   // pending_broadcast migration for the type set).
   pending_broadcast: string | null;
 
+  // A WalletHold value: `none` for an ordinary wallet, `held` to park
+  // it in `held` once funded instead of forwarding, `released` once it
+  // is back on the normal forward path (no longer cancellable). Only
+  // ever other than `none` together with a recipient.
+  hold: ColumnType<bigint, bigint | undefined, bigint>;
+
   created_at: IsoDateTime;
   updated_at: IsoDateTime;
 }

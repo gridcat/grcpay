@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
 import { WalletsServiceClass } from '../../../src/services/wallet/walletsService';
-import { WalletStatus } from '../../../src/models/Wallet';
+import { WalletHold, WalletStatus } from '../../../src/models/Wallet';
 import { db } from '../../../src/lib/db';
 import { setupTestDb, truncateAll, insertWallet } from '../../helpers/db';
 
@@ -233,6 +233,26 @@ describe('WalletsService', () => {
         tx_out: null,
         refund_tx: 'overpayment_refund_tx',
         refund_amount: BigInt(200_000_000),
+        refund_attempts: 5,
+        created_at: longAgo,
+        updated_at: longAgo,
+      });
+
+      await service.expireWallets();
+
+      expect(await status(row.id)).toBe(WalletStatus.funded);
+    });
+
+    // The integrator released this payment to the recipient, and the
+    // cancel path refuses to refund it. Expiry must not refund it
+    // either once the forward fails: it goes back to finish the forward.
+    it('routes a released wallet whose forward failed back to funded, never to the refund path', async () => {
+      const row = await insertWallet({
+        address: 'Sreleased_addr_67890abcdefghijkl1',
+        recipient: 'Srecipient_1234567890abcdefghijkl',
+        status: WalletStatus.error,
+        tx_out: null,
+        hold: WalletHold.released,
         refund_attempts: 5,
         created_at: longAgo,
         updated_at: longAgo,

@@ -1,4 +1,4 @@
-import { WalletMode, WalletStatus } from '../../models/Wallet';
+import { WalletHold, WalletMode, WalletStatus } from '../../models/Wallet';
 import { rpc } from '../../lib/gridcoin';
 import { db, now } from '../../lib/db';
 import { config } from '../../config';
@@ -59,7 +59,11 @@ export class WalletFundedProcessorServiceClass {
     // previously wedged the job loop for over an hour when the wallet
     // daemon's RPC got stuck (loop entered, blocked on setTXfee,
     // never returned even though there was literally nothing to do).
-    const funded = await this.loadFunded();
+    const loaded = await this.loadFunded();
+    // Held wallets get parked instead of paid out. Parking needs no
+    // RPC, so they are split off before the setTXfee gate below.
+    await this.parkHeld(loaded.filter((w) => w.hold === WalletHold.held));
+    const funded = loaded.filter((w) => w.hold !== WalletHold.held);
     if (!funded.length) return;
 
     const withRecipient = funded.filter((w) => w.recipient !== null);
@@ -480,6 +484,30 @@ export class WalletFundedProcessorServiceClass {
     // alert later.
     for (const key of this.stalledAlerted) {
       if (!stillStalledKeys.has(key)) this.stalledAlerted.delete(key);
+    }
+  }
+
+  // Moves wallets created with `hold` from funded to held. Nothing is
+  // broadcast, not even the refund of an overpayment, which goes out
+  // with the forward on release. The status guard lets a cancel that
+  // landed after loadFunded win.
+  private async parkHeld(wallets: WalletRow[]): Promise<void> {
+    for (const wallet of wallets) {
+      const result = await db
+        .updateTable('wallets')
+        .set({ status: WalletStatus.held, updated_at: now() })
+        .where('id', '=', wallet.id)
+        .where('status', '=', WalletStatus.funded)
+        .where('hold', '=', WalletHold.held)
+        .executeTakeFirst();
+      if (!result.numUpdatedRows || Number(result.numUpdatedRows) === 0) continue;
+      log.info(`Holding funded wallet ${wallet.address} until released`);
+      getEventEmitter<DbLogMessage>().emit('log', {
+        walletId: Number(wallet.id),
+        action: 'status',
+        oldStatus: WalletStatus.funded,
+        newStatus: WalletStatus.held,
+      });
     }
   }
 

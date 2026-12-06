@@ -1,3 +1,4 @@
+import { WalletStatus } from '../../models/Wallet';
 import { rpc } from '../../lib/gridcoin';
 import { config } from '../../config';
 import { log } from '../../lib/log';
@@ -34,7 +35,13 @@ export class IncomingTxIndexerServiceClass {
     const watchable = await db
       .selectFrom('wallets')
       .select(['id', 'address'])
-      .where('updated_at', '>=', cutoffIso)
+      // A held wallet stays watched for as long as the hold lasts: a
+      // refund needs every sender, and the row can sit untouched for
+      // days.
+      .where((eb) => eb.or([
+        eb('updated_at', '>=', cutoffIso),
+        eb('status', '=', WalletStatus.held),
+      ]))
       .execute();
     if (!watchable.length) return;
 

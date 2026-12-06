@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
 import { WalletFundedProcessorServiceClass } from '../../../src/services/wallet/walletFundedProcessorService';
 import { WalletsServiceClass } from '../../../src/services/wallet/walletsService';
-import { WalletStatus } from '../../../src/models/Wallet';
+import { WalletHold, WalletStatus } from '../../../src/models/Wallet';
 import { createMockRpc } from '../../helpers/mocks';
 import { db } from '../../../src/lib/db';
 import { setupTestDb, truncateAll, insertWallet } from '../../helpers/db';
@@ -68,6 +68,64 @@ describe('WalletFundedProcessorService', () => {
     await truncateAll();
     mockRpc = createMockRpc();
     service = new WalletFundedProcessorServiceClass(mockRpc as never);
+  });
+
+  describe('held wallets', () => {
+    it('parks a funded wallet created with hold instead of forwarding it', async () => {
+      const row = await insertWallet({
+        address: WALLET_ADDR,
+        recipient: RECIPIENT_ADDR,
+        status: WalletStatus.funded,
+        amount_required: BigInt(1_000_000_000),
+        amount_recieved: BigInt(1_200_000_000),
+        hold: WalletHold.held,
+      });
+
+      await service.processFunded();
+      // A second tick must leave it parked too.
+      await service.processFunded();
+
+      const after = await readWallet(row.id);
+      expect(after.status).toBe(WalletStatus.held);
+      expect(after.tx_out).toBeNull();
+      expect(after.refund_tx).toBeNull();
+      expect(mockRpc.setTXfee).not.toHaveBeenCalled();
+      expect(mockRpc.sendToAddress).not.toHaveBeenCalled();
+      expect(mockRpc.sendMany).not.toHaveBeenCalled();
+      expect(mockEmit).toHaveBeenCalledWith('log', expect.objectContaining({
+        walletId: Number(row.id),
+        action: 'status',
+        oldStatus: WalletStatus.funded,
+        newStatus: WalletStatus.held,
+      }));
+    });
+
+    it('still pays out an ordinary wallet in the same tick', async () => {
+      const held = await insertWallet({
+        address: WALLET_ADDR,
+        recipient: RECIPIENT_ADDR,
+        status: WalletStatus.funded,
+        amount_recieved: BigInt(1_000_000_000),
+        hold: WalletHold.held,
+      });
+      const plain = await insertWallet({
+        address: 'Splain_addr_1234567890abcdefghijkl',
+        recipient: RECIPIENT_ADDR,
+        status: WalletStatus.funded,
+        amount_required: BigInt(1_000_000_000),
+        amount_recieved: BigInt(1_000_000_000),
+      });
+      mockRpc.sendToAddress.mockResolvedValue('tx_output_hash_123');
+
+      await service.processFunded();
+
+      expect((await readWallet(held.id)).status).toBe(WalletStatus.held);
+      // Only the ordinary wallet is forwarded.
+      expect(mockRpc.sendToAddress).toHaveBeenCalledExactlyOnceWith(RECIPIENT_ADDR, expect.any(Number), 'Splain_addr_1234567890abcdefghijkl');
+      const after = await readWallet(plain.id);
+      expect(after.status).toBe(WalletStatus.processed);
+      expect(after.tx_out).toBe('tx_output_hash_123');
+    });
   });
 
   describe('processWithoutRecipient', () => {
