@@ -9,7 +9,7 @@ import { findSenderAddress } from './senderLookup';
 import { recordTxFee } from './txFee';
 import { canRetryRefund } from '../../lib/refundBackoff';
 import { grc2halford, halford2grc, MIN_FEE_HALFORD as minFeeHalford } from '../../lib/nomination';
-import { TimeoutError } from '../../lib/withTimeout';
+import { sendMayHaveCommitted } from '../../lib/sendFailure';
 import type { WalletRow } from '../../lib/database';
 
 /**
@@ -182,14 +182,13 @@ export class WalletLatePaymentProcessorServiceClass {
     try {
       tx = await this.grcRpc.sendToAddress(sender, refundGrc);
     } catch (e) {
-      // Timeout-after-commit: daemon may have committed before the
-      // RPC reply dropped. Leave the marker for operator
-      // reconciliation; the next tick's claim filter excludes the
-      // row, preventing a duplicate refund broadcast.
-      if (e instanceof TimeoutError) {
+      // The daemon may have committed before the reply was lost. Leave
+      // the marker for operator reconciliation; the next tick's claim
+      // filter excludes the row, preventing a duplicate refund broadcast.
+      if (sendMayHaveCommitted(e)) {
         log.error(
           `CRITICAL: late-payment sendToAddress to ${sender} for `
-          + `${wallet.address} timed out — daemon may have committed. `
+          + `${wallet.address} failed (${e}); the daemon may have committed. `
           + `Marker ${intentMarker} left in place for operator reconciliation.`,
         );
         return;

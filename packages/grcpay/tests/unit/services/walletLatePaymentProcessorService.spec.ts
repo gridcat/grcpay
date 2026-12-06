@@ -1,4 +1,5 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { RPCError } from 'gridcoin-rpc/dist/Errors/RpcError';
 import { WalletLatePaymentProcessorServiceClass } from '../../../src/services/wallet/walletLatePaymentProcessorService';
 import { WalletStatus } from '../../../src/models/Wallet';
 import { createMockRpc } from '../../helpers/mocks';
@@ -206,13 +207,32 @@ describe('WalletLatePaymentProcessorService', () => {
     });
     mockRpc.getReceivedByAddress.mockResolvedValue(12);
     wireFindSender(mockRpc, 2);
-    mockRpc.sendToAddress.mockRejectedValue(new Error('wallet is locked'));
+    mockRpc.sendToAddress.mockRejectedValue(new RPCError('Error: Please enter the wallet passphrase with walletpassphrase first.', -13));
 
     await service.processLatePayments();
 
     const after = await readWallet(row.id);
     expect(after.amount_recieved).toBe(BigInt(1_000_000_000));
     expect(after.refund_attempts).toBe(BigInt(1));
+  });
+
+  it('keeps the late-refund marker and does not resend when the reply is lost', async () => {
+    const row = await insertWallet({
+      address: WALLET_ADDR,
+      status: WalletStatus.processed,
+      amount_recieved: BigInt(1_000_000_000),
+      refund_attempts: 0,
+    });
+    mockRpc.getReceivedByAddress.mockResolvedValue(12);
+    wireFindSender(mockRpc, 2);
+    mockRpc.sendToAddress.mockRejectedValueOnce(Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }));
+
+    await service.processLatePayments();
+    await service.processLatePayments();
+
+    const after = await readWallet(row.id);
+    expect(after.pending_broadcast).not.toBeNull();
+    expect(mockRpc.sendToAddress).toHaveBeenCalledTimes(1);
   });
 
   it('gives up and bumps amount_recieved after MAX_REFUND_ATTEMPTS failures', async () => {
@@ -226,7 +246,7 @@ describe('WalletLatePaymentProcessorService', () => {
     });
     mockRpc.getReceivedByAddress.mockResolvedValue(12);
     wireFindSender(mockRpc, 2);
-    mockRpc.sendToAddress.mockRejectedValue(new Error('still locked'));
+    mockRpc.sendToAddress.mockRejectedValue(new RPCError('Error: Please enter the wallet passphrase with walletpassphrase first.', -13));
 
     await service.processLatePayments();
 

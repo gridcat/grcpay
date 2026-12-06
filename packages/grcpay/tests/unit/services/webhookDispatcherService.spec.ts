@@ -1,4 +1,12 @@
-import { beforeAll, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
+import {
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+  type Mock,
+} from 'vitest';
 
 vi.mock('axios', () => ({ default: { post: vi.fn() } }));
 vi.mock('../../../src/lib/ssrfGuard', async () => {

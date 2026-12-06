@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
+import { RPCError } from 'gridcoin-rpc/dist/Errors/RpcError';
 import { WalletFundedProcessorServiceClass } from '../../../src/services/wallet/walletFundedProcessorService';
 import { WalletsServiceClass } from '../../../src/services/wallet/walletsService';
 import { WalletHold, WalletStatus } from '../../../src/models/Wallet';
@@ -352,7 +353,7 @@ describe('WalletFundedProcessorService', () => {
         refund_attempts: 0,
       });
       wireFindSender(mockRpc);
-      mockRpc.sendMany.mockRejectedValueOnce(new Error('transaction rejected — coins already spent'));
+      mockRpc.sendMany.mockRejectedValueOnce(new RPCError('Insufficient funds', -6));
 
       await service.processFunded();
 
@@ -414,7 +415,7 @@ describe('WalletFundedProcessorService', () => {
         updated_at: farInThePast,
       });
       wireFindSender(mockRpc);
-      mockRpc.sendMany.mockRejectedValueOnce(new Error('still failing'));
+      mockRpc.sendMany.mockRejectedValueOnce(new RPCError('Insufficient funds', -6));
 
       await service.processFunded();
 
@@ -488,7 +489,7 @@ describe('WalletFundedProcessorService', () => {
         amount_recieved: BigInt(1_000_000_000),
         refund_attempts: 0,
       });
-      mockRpc.sendToAddress.mockRejectedValueOnce(new Error('Insufficient funds'));
+      mockRpc.sendToAddress.mockRejectedValueOnce(new RPCError('Insufficient funds', -6));
 
       await service.processFunded();
 
@@ -508,6 +509,26 @@ describe('WalletFundedProcessorService', () => {
       }));
     });
 
+    it('keeps the forward marker and does not resend when the reply is lost', async () => {
+      const row = await insertWallet({
+        address: WALLET_ADDR,
+        recipient: RECIPIENT_ADDR,
+        status: WalletStatus.funded,
+        amount_required: BigInt(1_000_000_000),
+        amount_recieved: BigInt(1_000_000_000),
+        refund_attempts: 0,
+      });
+      mockRpc.sendToAddress.mockRejectedValueOnce(Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }));
+
+      await service.processFunded();
+      await service.processFunded();
+
+      const after = await readWallet(row.id);
+      expect(after.status).toBe(WalletStatus.funded);
+      expect(after.pending_broadcast).toMatch(/^forward:/);
+      expect(mockRpc.sendToAddress).toHaveBeenCalledTimes(1);
+    });
+
     it('carries the burned budget forward when exhausted forward retries escalate to error', async () => {
       const { config } = await import('../../../src/config');
       const farInThePast = new Date(Date.now() - 1000 * 60 * 60).toISOString();
@@ -520,7 +541,7 @@ describe('WalletFundedProcessorService', () => {
         refund_attempts: config.FORWARD_RETRY_MAX_ATTEMPTS - 1,
         updated_at: farInThePast,
       });
-      mockRpc.sendToAddress.mockRejectedValueOnce(new Error('still insufficient'));
+      mockRpc.sendToAddress.mockRejectedValueOnce(new RPCError('Insufficient funds', -6));
 
       await service.processFunded();
 
@@ -552,7 +573,7 @@ describe('WalletFundedProcessorService', () => {
         created_at: longAgo,
         updated_at: longAgo,
       });
-      mockRpc.sendToAddress.mockRejectedValueOnce(new Error('still insufficient'));
+      mockRpc.sendToAddress.mockRejectedValueOnce(new RPCError('Insufficient funds', -6));
 
       await service.processFunded();
       let after = await readWallet(row.id);

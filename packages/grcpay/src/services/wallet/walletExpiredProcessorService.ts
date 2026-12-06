@@ -9,7 +9,7 @@ import { findAllSenders } from './senderLookup';
 import { recordTxFee } from './txFee';
 import { canRetryRefund } from '../../lib/refundBackoff';
 import { grc2halford, halford2grc, MIN_FEE_HALFORD as minFeeHalford } from '../../lib/nomination';
-import { TimeoutError } from '../../lib/withTimeout';
+import { sendMayHaveCommitted } from '../../lib/sendFailure';
 import type { WalletRow } from '../../lib/database';
 
 const ZERO = BigInt(0);
@@ -44,7 +44,7 @@ export class WalletExpiredProcessorServiceClass {
       // churn through deferOrError → setTerminal(error). The marker
       // also gates against re-broadcasting any sender whose previous
       // sendToAddress may have committed before the RPC reply was
-      // dropped (TimeoutError path).
+      // lost (see sendMayHaveCommitted).
       .where('pending_broadcast', 'is', null)
       .execute();
     if (!expiredWallets.length) return;
@@ -231,7 +231,7 @@ export class WalletExpiredProcessorServiceClass {
     let totalRefundedHalford = ZERO;
     let accountedHalford = ZERO;
     let anyAttempted = false;
-    let timeoutSeen = false;
+    let uncertainSend = false;
 
     for (const sender of senders) {
       if (sender.amountHalford <= minFeeHalford) {
@@ -265,18 +265,18 @@ export class WalletExpiredProcessorServiceClass {
         // eslint-disable-next-line no-await-in-loop
         await recordTxFee(this.grcRpc, Number(wallet.id), tx);
       } catch (e) {
-        // Timeout-after-commit: daemon may have committed this send
-        // even though the RPC reply was lost. We can't safely call
+        // The daemon may have committed this send even though the RPC
+        // reply was lost. We can't safely call
         // findAllSenders again next tick without risk of double-paying
         // this sender, so leave the batch marker in place and force
         // operator reconciliation.
-        if (e instanceof TimeoutError) {
+        if (sendMayHaveCommitted(e)) {
           log.error(
             `CRITICAL: expired refund sendToAddress to ${sender.address} for `
-            + `${addr} timed out — daemon may have committed. Batch marker `
+            + `${addr} failed (${e}); the daemon may have committed. Batch marker `
             + `${batchMarker} left in place for operator reconciliation.`,
           );
-          timeoutSeen = true;
+          uncertainSend = true;
           break;
         }
         log.error(
@@ -290,7 +290,7 @@ export class WalletExpiredProcessorServiceClass {
     // will surface it. processExpired's marker filter keeps the next tick
     // from re-entering, which would risk double-refunding any sender whose
     // broadcast may have committed.
-    if (timeoutSeen) return;
+    if (uncertainSend) return;
 
     if (!anyAttempted) {
       // Every sender was below the dust threshold — nothing to do.

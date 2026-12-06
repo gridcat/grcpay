@@ -6,6 +6,7 @@ import {
   it,
   vi,
 } from 'vitest';
+import { RPCError } from 'gridcoin-rpc/dist/Errors/RpcError';
 import { WalletExpiredProcessorServiceClass } from '../../../src/services/wallet/walletExpiredProcessorService';
 import { WalletLatePaymentProcessorServiceClass } from '../../../src/services/wallet/walletLatePaymentProcessorService';
 import { WalletsService } from '../../../src/services/wallet/walletsService';
@@ -402,13 +403,28 @@ describe('WalletExpiredProcessorService', () => {
       const row = await insertWallet({ address: WALLET_ADDR, status: WalletStatus.expired });
       wireBalance(mockRpc, 10);
       wireSingleSender(mockRpc, WALLET_ADDR, SENDER_A, 10);
-      mockRpc.sendToAddress.mockRejectedValue(new Error('Wallet locked'));
+      mockRpc.sendToAddress.mockRejectedValue(new RPCError('Error: Please enter the wallet passphrase with walletpassphrase first.', -13));
 
       await service.processExpired();
 
       const after = await readWallet(row.id);
       expect(after.status).toBe(WalletStatus.expired); // not a terminal error
       expect(after.refund_attempts).toBe(BigInt(1));
+    });
+
+    it('keeps the batch marker and does not resend when the reply is lost', async () => {
+      const row = await insertWallet({ address: WALLET_ADDR, status: WalletStatus.expired });
+      wireBalance(mockRpc, 10);
+      wireSingleSender(mockRpc, WALLET_ADDR, SENDER_A, 10);
+      mockRpc.sendToAddress.mockRejectedValueOnce(Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }));
+
+      await service.processExpired();
+      await service.processExpired();
+
+      const after = await readWallet(row.id);
+      expect(after.status).toBe(WalletStatus.expired);
+      expect(after.pending_broadcast).toMatch(/^expired_refund_batch:/);
+      expect(mockRpc.sendToAddress).toHaveBeenCalledTimes(1);
     });
 
     it('parks in error on PARTIAL success (retry would double-pay)', async () => {
@@ -419,7 +435,7 @@ describe('WalletExpiredProcessorService', () => {
         { sender: SENDER_B, amount: 3, time: 2000 });
       mockRpc.sendToAddress
         .mockResolvedValueOnce('refund_a_tx')
-        .mockRejectedValueOnce(new Error('rpc glitch'));
+        .mockRejectedValueOnce(new RPCError('Insufficient funds', -6));
 
       await service.processExpired();
 

@@ -9,7 +9,7 @@ import { findSenderAddress } from './senderLookup';
 import { recordTxFee } from './txFee';
 import { canRetryRefund } from '../../lib/refundBackoff';
 import { halford2grc, grc2halford, MIN_FEE_HALFORD as minFeeHalford } from '../../lib/nomination';
-import { TimeoutError } from '../../lib/withTimeout';
+import { sendMayHaveCommitted } from '../../lib/sendFailure';
 import type { WalletRow } from '../../lib/database';
 
 // outcome:
@@ -190,16 +190,15 @@ export class WalletFundedProcessorServiceClass {
     try {
       tx = await this.grcRpc.sendToAddress(sender, refundAmountGrc);
     } catch (e) {
-      // Timeout-after-commit: same hazard as the merchant-forward
-      // catch path — daemon may have committed the broadcast before
-      // the RPC reply dropped. Keep the marker; recovery is operator-
-      // driven via recoverInterruptedSettlements. Returning 'retry'
-      // here would let the next tick re-enter and broadcast a second
-      // overpayment refund.
-      if (e instanceof TimeoutError) {
+      // Same hazard as the merchant-forward catch path: the daemon may
+      // have committed the broadcast before the reply was lost. Keep the
+      // marker; recovery is operator-driven via
+      // recoverInterruptedSettlements. Returning 'retry' here would let
+      // the next tick re-enter and broadcast a second overpayment refund.
+      if (sendMayHaveCommitted(e)) {
         log.error(
           `CRITICAL: overpayment refund sendToAddress for ${wallet.address} `
-          + 'timed out — daemon may have committed the broadcast. Marker '
+          + `failed (${e}); the daemon may have committed the broadcast. Marker `
           + `${intentMarker} left in place for operator reconciliation.`,
         );
         return {
@@ -209,7 +208,7 @@ export class WalletFundedProcessorServiceClass {
           refundedHalford: BigInt(0),
         };
       }
-      // Pre-commit failure (connection refused, wallet locked, etc.) —
+      // Pre-commit failure (connection refused, wallet locked, etc.):
       // broadcast didn't happen, clear the marker so the next tick
       // can retry.
       try {
@@ -626,18 +625,18 @@ export class WalletFundedProcessorServiceClass {
     try {
       tx = await this.grcRpc.sendMany('', recipients);
     } catch (e) {
-      if (e instanceof TimeoutError) {
-        // May have committed before the reply dropped — leave the marker
+      if (sendMayHaveCommitted(e)) {
+        // May have committed before the reply was lost. Leave the marker
         // for operator reconciliation (branch B). Re-broadcasting could
         // double-pay BOTH the buyer and the merchant.
         log.error(
-          `CRITICAL: combined settle sendMany for ${wallet.address} timed out — daemon `
-          + `may have committed. Marker ${intentMarker} left for operator reconciliation.`,
+          `CRITICAL: combined settle sendMany for ${wallet.address} failed (${e}); the `
+          + `daemon may have committed. Marker ${intentMarker} left for operator reconciliation.`,
         );
         return;
       }
-      // Pre-commit failure (e.g. cross-wallet "coins already spent"
-      // contention) — nothing broadcast. Clear the marker and bump the
+      // Pre-commit failure (e.g. insufficient spendable funds while a
+      // fresh UTXO matures) — nothing broadcast. Clear the marker and bump the
       // retry counter in one statement so the row stays `funded` and
       // self-heals on a later tick (throttled by shouldDeferForBackoff);
       // escalate to `error` only once retries are exhausted.
@@ -1144,21 +1143,21 @@ export class WalletFundedProcessorServiceClass {
           continue;
         }
         log.error(`Failed to process funded wallet ${wallet.address}: ${e}`);
-        // Timeout-after-commit hazard: when sendToAddress rejects with
-        // a TimeoutError, the daemon MAY have committed the broadcast
-        // before the RPC reply was dropped. Treating this as "no
+        // Commit-then-lost-reply hazard: when sendToAddress fails with a
+        // timeout, a connection reset or an unreadable reply, the daemon
+        // MAY have committed the broadcast before the reply was lost. Treating this as "no
         // broadcast happened" and flipping to `error` would let
         // expireWallets re-include the row → buyer refund issued by
         // expired processor → on top of the on-chain forward the
         // daemon may have actually broadcast → double-debit. Keep the
         // marker set; recoverInterruptedSettlements will log it for
         // operator reconciliation against on-chain history. Pre-commit
-        // failures (connection refused, wallet locked, malformed RPC)
-        // are safe to retry/refund — they fall through to the normal
+        // failures (connection refused, wallet locked, insufficient
+        // funds) are safe to retry/refund — they fall through to the normal
         // marker-clear + status=error path.
-        if (e instanceof TimeoutError) {
+        if (sendMayHaveCommitted(e)) {
           log.error(
-            `CRITICAL: sendToAddress for ${wallet.address} timed out — the `
+            `CRITICAL: sendToAddress for ${wallet.address} failed (${e}); the `
             + 'daemon may have committed the broadcast before the RPC reply '
             + `was dropped. Marker ${intentMarker} left in place; operator `
             + 'must reconcile against chain history.',
