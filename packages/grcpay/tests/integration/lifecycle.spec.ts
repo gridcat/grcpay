@@ -123,6 +123,7 @@ describe('Wallet lifecycle integration', () => {
       status: WalletStatus.funded,
     });
 
+    mockRpc.getReceivedByAddress.mockResolvedValue(12);
     wireSender(mockRpc);
     mockRpc.sendMany.mockResolvedValue('settle_tx');
     await fundedProcessor.processFunded();

@@ -38,6 +38,10 @@ export class WalletFundedProcessorServiceClass {
   // right behavior (operator should re-notice on first boot post-fix).
   private stalledAlerted = new Set<string>();
 
+  // Same once-per-episode alerting for wallets whose deposit is no
+  // longer fully confirmed (see filterStillBacked).
+  private unbackedAlerted = new Set<string>();
+
   constructor(
     private grcRpc = rpc,
   ) {}
@@ -63,7 +67,9 @@ export class WalletFundedProcessorServiceClass {
     // Held wallets get parked instead of paid out. Parking needs no
     // RPC, so they are split off before the setTXfee gate below.
     await this.parkHeld(loaded.filter((w) => w.hold === WalletHold.held));
-    const funded = loaded.filter((w) => w.hold !== WalletHold.held);
+    const funded = await this.filterStillBacked(
+      loaded.filter((w) => w.hold !== WalletHold.held),
+    );
     if (!funded.length) return;
 
     const withRecipient = funded.filter((w) => w.recipient !== null);
@@ -83,6 +89,95 @@ export class WalletFundedProcessorServiceClass {
 
     await this.processWithoutRecipient(withoutRecipient);
     await this.processWithRecipient(withRecipient);
+  }
+
+  // The balance updater stops reading an address once its wallet is
+  // funded, and the payouts below only check the daemon's pooled
+  // balance, which other invoices' coins can cover. A deposit reorged
+  // or double-spent away after MIN_CONFIRMATIONS would then be paid out
+  // of someone else's money. Re-read each address and hold any wallet
+  // whose confirmed receipts no longer cover the recorded amount. Past
+  // its deadline such a wallet goes to `error`, so the rescue expires it
+  // and the expired processor refunds whatever is still confirmed.
+  private async filterStillBacked(wallets: WalletRow[]): Promise<WalletRow[]> {
+    const backed: WalletRow[] = [];
+    for (const wallet of wallets) {
+      let confirmedHalford: bigint;
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        confirmedHalford = grc2halford(await this.grcRpc.getReceivedByAddress(
+          wallet.address,
+          config.MIN_CONFIRMATIONS,
+        ));
+      } catch (e) {
+        log.warn(`Skipping ${wallet.address} this tick: balance re-check failed: ${e}`);
+        if (this.isPastDeadline(wallet)) {
+          // eslint-disable-next-line no-await-in-loop
+          await this.parkPastDeadline(wallet, `balance re-check failed before expiry: ${e}`);
+        }
+        continue;
+      }
+      if (confirmedHalford >= wallet.amount_recieved) {
+        this.unbackedAlerted.delete(wallet.address);
+        backed.push(wallet);
+        continue;
+      }
+      if (this.isPastDeadline(wallet)) {
+        this.unbackedAlerted.delete(wallet.address);
+        // eslint-disable-next-line no-await-in-loop
+        await this.parkPastDeadline(
+          wallet,
+          `deposit not covered before expiry: ${confirmedHalford} of `
+          + `${wallet.amount_recieved} halford confirmed`,
+        );
+        continue;
+      }
+      if (!this.unbackedAlerted.has(wallet.address)) {
+        this.unbackedAlerted.add(wallet.address);
+        log.error(
+          `CRITICAL: ${wallet.address} records ${wallet.amount_recieved} halford received but `
+          + `only ${confirmedHalford} is confirmed now (reorg or double-spend?). Payout held `
+          + 'until the deposit is covered again.',
+        );
+      }
+    }
+    return backed;
+  }
+
+  private isPastDeadline(wallet: WalletRow): boolean {
+    const lifespanSec = wallet.lifespan_seconds === null
+      ? config.LIFE_SPAN
+      : Number(wallet.lifespan_seconds);
+    return Date.now() >= new Date(wallet.created_at).getTime() + lifespanSec * 1000;
+  }
+
+  // Moves a funded wallet that can't be paid out by its deadline to
+  // `error`. The attempt is COUNTED on the way out, because expireWallets
+  // rate-limits its rescue on this counter: a zero would let the rescue
+  // fire on the very next tick and bounce the row straight back to
+  // `funded`.
+  private async parkPastDeadline(wallet: WalletRow, detail: string): Promise<void> {
+    const result = await db
+      .updateTable('wallets')
+      .set({
+        status: WalletStatus.error,
+        refund_attempts: BigInt(Number(wallet.refund_attempts) + 1),
+        updated_at: now(),
+      })
+      .where('id', '=', wallet.id)
+      .where('status', '=', WalletStatus.funded)
+      .executeTakeFirst();
+    if (!result.numUpdatedRows || Number(result.numUpdatedRows) === 0) {
+      log.warn(`Parking ${wallet.address} past its deadline lost the race — concurrent writer.`);
+      return;
+    }
+    getEventEmitter<DbLogMessage>().emit('log', {
+      walletId: Number(wallet.id),
+      action: 'status',
+      oldStatus: WalletStatus.funded,
+      newStatus: WalletStatus.error,
+      detail,
+    });
   }
 
   private shouldDeferForBackoff(wallet: WalletRow): boolean {
@@ -870,11 +965,7 @@ export class WalletFundedProcessorServiceClass {
       // bound holds customer money indefinitely — including a probe that
       // throws every tick. Both the shortfall branch and the probe catch
       // must therefore be able to terminalize.
-      const lifespanSec = wallet.lifespan_seconds === null
-        ? config.LIFE_SPAN
-        : Number(wallet.lifespan_seconds);
-      const deadline = new Date(wallet.created_at).getTime() + lifespanSec * 1000;
-      const pastDeadline = Date.now() >= deadline;
+      const pastDeadline = this.isPastDeadline(wallet);
 
       let spendableHalford: bigint | null = null;
       try {
@@ -902,32 +993,12 @@ export class WalletFundedProcessorServiceClass {
         }
         // Bounded by the wallet's own lifespan, NOT an attempt counter:
         // maturity is wall-clock, so counting attempts measures the wrong
-        // thing. The attempt is still COUNTED on the way out, because
-        // expireWallets rate-limits its rescue on this counter — a zero
-        // would let the rescue fire on the very next tick and bounce the
-        // row straight back to `funded`.
-        const expiredResult = await db
-          .updateTable('wallets')
-          .set({
-            status: WalletStatus.error,
-            refund_attempts: BigInt(Number(wallet.refund_attempts) + 1),
-            updated_at: now(),
-          })
-          .where('id', '=', wallet.id)
-          .where('status', '=', WalletStatus.funded)
-          .executeTakeFirst();
-        if (!expiredResult.numUpdatedRows || Number(expiredResult.numUpdatedRows) === 0) {
-          log.warn(`Spendability wait for ${wallet.address} lost the race — concurrent writer.`);
-          continue;
-        }
-        getEventEmitter<DbLogMessage>().emit('log', {
-          walletId: Number(wallet.id),
-          action: 'status',
-          oldStatus: WalletStatus.funded,
-          newStatus: WalletStatus.error,
-          detail: 'funds never became spendable before expiry: '
-            + `${spendableHalford ?? 'probe unavailable'} of ${remainingHalford} halford`,
-        });
+        // thing.
+        await this.parkPastDeadline(
+          wallet,
+          'funds never became spendable before expiry: '
+          + `${spendableHalford ?? 'probe unavailable'} of ${remainingHalford} halford`,
+        );
         continue;
       }
 
