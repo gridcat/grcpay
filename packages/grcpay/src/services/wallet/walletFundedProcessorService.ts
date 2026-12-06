@@ -1298,10 +1298,9 @@ export class WalletFundedProcessorServiceClass {
           newStatus: exhausted
             ? WalletStatus.error
             : `attempt ${attempts}/${config.FORWARD_RETRY_MAX_ATTEMPTS}`,
-          // Persist WHY the forward failed (e.g. "transaction rejected —
-          // coins already spent") so it's visible to read-only
-          // observers, not just in stdout. Bounded so a verbose RPC
-          // error can't bloat the row.
+          // Persist WHY the forward failed (e.g. "Insufficient funds")
+          // so it's visible to read-only observers, not just in stdout.
+          // Bounded so a verbose RPC error can't bloat the row.
           detail: exhausted
             ? `forward failed after ${attempts} attempts: ${String(e).slice(0, 500)}`
             : `forward failed: ${String(e).slice(0, 500)}`,

@@ -11,7 +11,6 @@ describe('sendMayHaveCommitted', () => {
     ['a timeout', new TimeoutError('Gridcoin RPC sendToAddress timed out after 30000ms')],
     ['a connection reset', withCode('ECONNRESET')],
     ['a socket hang up', new Error('socket hang up')],
-    ['an unreadable reply', new SyntaxError('Unexpected end of JSON input')],
     ['a send rejection (sendtoaddress)', new RPCError('Error: The transaction was rejected.  This might happen if ...', -4)],
     ['a commit failure (sendmany)', new RPCError('Transaction commit failed', -4)],
   ])('treats %s as possibly committed', (_label, e) => {
@@ -25,6 +24,7 @@ describe('sendMayHaveCommitted', () => {
     ['a refused connection', withCode('ECONNREFUSED')],
     ['an unknown host', withCode('ENOTFOUND')],
     ['an open breaker', withCode('RPC_BREAKER_OPEN')],
+    ['a non-JSON reply', new SyntaxError('Unexpected token \'W\', "Work queue depth exceeded" is not valid JSON')],
   ])('treats %s as never sent', (_label, e) => {
     expect(sendMayHaveCommitted(e)).toBe(false);
   });

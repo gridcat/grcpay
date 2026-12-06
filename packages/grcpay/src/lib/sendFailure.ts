@@ -11,13 +11,20 @@ const COMMIT_REJECTED = /transaction was rejected|transaction commit failed/i;
 /**
  * Whether a failed send RPC may still have broadcast its transaction.
  * False only when the error proves nothing went out: any other daemon
- * error reply, rejected credentials, an open breaker, or a connection that
- * was never made. A timeout, a connection reset or an unreadable reply can
- * follow a committed send, so the caller must keep its broadcast marker.
+ * error reply, rejected credentials, a complete reply that isn't JSON,
+ * an open breaker, or a connection that was never made. A timeout or a
+ * connection reset can follow a committed send, so the caller must keep
+ * its broadcast marker.
  */
 export function sendMayHaveCommitted(e: unknown): boolean {
   if (e instanceof RPCError) return COMMIT_REJECTED.test(e.message);
   if (e instanceof AuthenticationError) return false;
+  // gridcoin-rpc parses the body only once it has fully arrived, and the
+  // daemon's RPC handler always answers in JSON. A complete non-JSON body
+  // is an HTTP-level refusal (e.g. a busy daemon's plain-text 503), sent
+  // before the call ran. A body cut off mid-way never parses: it hangs
+  // until the timeout instead.
+  if (e instanceof SyntaxError) return false;
   const code = (e as { code?: unknown } | null)?.code;
   return !(typeof code === 'string' && NEVER_SENT_CODES.has(code));
 }
